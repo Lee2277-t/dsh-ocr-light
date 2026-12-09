@@ -12,8 +12,11 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
-const root = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/u, '$1')
+// fileURLToPath keeps non-ASCII paths intact: URL.pathname keeps %-encoding, so a
+// checkout under D:\开发\... turned every read below into ENOENT on an escaped path.
+const root = fileURLToPath(new URL('..', import.meta.url))
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
 test('package.json names the package and declares a bundle patch', () => {
