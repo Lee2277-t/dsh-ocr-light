@@ -36,7 +36,8 @@
     }
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.1-0"
   },
   "keywords": [
     "dsh-plugin",
@@ -47,5 +48,9 @@
     "offline",
     "local"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lee2277-t/dsh-ocr-light.git"
+  }
 }

@@ -56,11 +56,11 @@ light-ocr 的原生 onnxruntime 扩展在 **Electron 进程里会直接崩掉**�
 
 ## 安装
 
-插件目录：`D:\plugins\dsh-ocr-light`（link 安装）。桌面版 profile 被 Electron 独占，`dsh plugin` 命令会拒绝，所以按下面手工装（等同市场内部做的事）：
+插件目录：`D:\dsh-plugins\dsh-ocr-light`（link 安装）。桌面版 profile 被 Electron 独占，`dsh plugin` 命令会拒绝，所以按下面手工装（等同市场内部做的事）：
 
 ```powershell
 # 1) 装插件自己的依赖（light-ocr ~30 MB 模型 + 平台二进制；pnp 装一次即可）
-cd D:\plugins\dsh-ocr-light
+cd D:\dsh-plugins\dsh-ocr-light
 pnpm install
 
 # 2) profile/package.json 里加依赖
@@ -69,7 +69,7 @@ pnpm install
 # 3) profile/package.json 的 dsh.profile.bundles 里加 "dsh-ocr-light"
 
 # 4) 在 profile 目录跑一次安装，把 link 挂上
-pnpm install --dir "D:\迁移自C盘\第四批\dsh\profiles\desktop"
+pnpm install --dir "%USERPROFILE%\AppData\Roaming\dsh\profiles\desktop"
 
 # 5) 重启 DSH（host 插件在启动时装载）
 ```
