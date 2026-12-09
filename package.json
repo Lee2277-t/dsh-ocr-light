@@ -1,0 +1,51 @@
+{
+  "name": "dsh-ocr-light",
+  "version": "0.2.0",
+  "description": "Local offline OCR for DeepSeek Harness, powered by light-ocr (PP-OCRv6 + ONNX Runtime): ocr_image / ocr_pdf / ocr_status tools, zero API cost, no vision model required. / 本地离线 OCR：截图与 PDF 逐页转文字，不花额度、不走视觉模型。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "worker.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@arcships/light-ocr": "0.5.9",
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.3.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "ocr",
+    "ppocr",
+    "light-ocr",
+    "offline",
+    "local"
+  ],
+  "license": "MIT"
+}

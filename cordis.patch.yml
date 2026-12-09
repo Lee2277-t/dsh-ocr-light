@@ -1,0 +1,8 @@
+# dsh-ocr-light bundle patch: mounts the local OCR plugin into the host profile.
+- insert:
+    - id: ocr-light
+      name: 'dsh-ocr-light'
+      config:
+        provider: auto
+        dpi: 150
+        autoOcr: always
