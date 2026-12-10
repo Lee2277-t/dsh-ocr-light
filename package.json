@@ -4,6 +4,9 @@
   "description": "Local offline OCR for DeepSeek Harness, powered by light-ocr (PP-OCRv6 + ONNX Runtime): ocr_image / ocr_pdf / ocr_status tools, zero API cost, no vision model required. / 本地离线 OCR：截图与 PDF 逐页转文字，不花额度、不走视觉模型。",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test"
+  },
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"
@@ -49,6 +52,7 @@
     "local"
   ],
   "license": "MIT",
+  "author": "Lee2277-t",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lee2277-t/dsh-ocr-light.git"
