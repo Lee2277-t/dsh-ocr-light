@@ -1,12 +1,9 @@
 {
   "name": "dsh-ocr-light",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local offline OCR for DeepSeek Harness, powered by light-ocr (PP-OCRv6 + ONNX Runtime): ocr_image / ocr_pdf / ocr_status tools, zero API cost, no vision model required. / 本地离线 OCR：截图与 PDF 逐页转文字，不花额度、不走视觉模型。",
   "type": "module",
   "main": "index.js",
-  "scripts": {
-    "test": "node --test"
-  },
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json"
@@ -16,8 +13,22 @@
     "worker.mjs",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
     "icon.svg"
   ],
+  "scripts": {
+    "test": "node --test",
+    "pack:check": "npm pack --dry-run"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lee2277-t/dsh-ocr-light.git"
+  },
+  "homepage": "https://github.com/Lee2277-t/dsh-ocr-light#readme",
+  "bugs": {
+    "url": "https://github.com/Lee2277-t/dsh-ocr-light/issues"
+  },
+  "author": "Lee2277-t",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -39,8 +50,7 @@
     }
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1-0"
+    "node": "^22.19.0 || >=24.0.0"
   },
   "keywords": [
     "dsh-plugin",
@@ -51,10 +61,5 @@
     "offline",
     "local"
   ],
-  "license": "MIT",
-  "author": "Lee2277-t",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Lee2277-t/dsh-ocr-light.git"
-  }
+  "license": "MIT"
 }

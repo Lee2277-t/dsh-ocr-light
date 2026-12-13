@@ -8,22 +8,74 @@
 
 | 工具 | 用途 |
 |---|---|
-| `ocr_image` | 识别 PNG / JPEG / BMP / TIFF / WebP 里的文字 |
+| `ocr_image` | 识别 PNG / JPEG 里的文字（BMP/TIFF/WebP/GIF 会直接提示另存为 PNG——引擎只解这两种） |
 | `ocr_pdf` | PDF 逐页转文字，支持 `pages: "1-3,5"`、`dpi` |
-| `ocr_status` | 查看引擎版本、worker 状态、实际使用的 Node |
+| `ocr_status` | 查看插件/引擎版本、worker 状态、实际使用的 Node、最近几次判定 |
 
-## 粘贴图自动 OCR（默认开启）
+## 粘贴图自动 OCR（默认 always，可选 auto / smart / off）
 
-聊天里粘贴/拖入的图片，在**发给模型之前**就会被本地 OCR 换成文字（`[图片 N 的 OCR 文字…]` 文本块），原图不上 wire、不产生图片 token。历史消息重新投影时按附件 ID 命中缓存，不会重复识别。
+聊天里粘贴/拖入的图片，在**发给模型之前**按 `autoOcr` 的模式处理。历史消息重新投影时按附件 ID 命中缓存，不会重复识别。
 
-- 纯文本模型也能收图：插件会给 `llm.resolveModelInfo` 声明的 `inputModalities` 补上 `image` 放行准入，紧接着把图片块改写掉，模型实际收到的仍然是文字。
-- 代价：模型看不到版面、图表、颜色这类**视觉信息**。需要模型看图（设计稿、图表、截图对比）时，把 `autoOcr` 设成 `off`。
-- 单条消息最多自动识别 `autoOcrMaxImages` 张，每张最多 `autoOcrMaxChars` 字符，超出的图替换成占位文字。
+| `autoOcr` | 行为 | 适合 |
+|---|---|---|
+| `always`（默认） | 所有图片都换成 OCR 文字 | 纯文本模型，想省图片 token |
+| `auto` | 模型能看图时**再看图片内容**：一整页题目/合同/扫描件才换文字，普通截图原图直发；模型不能看图时一律换文字 | 平时一边问题目一边问「这张图是什么」 |
+| `smart` | 模型能看图就**原图直发**，纯文本模型才换文字 | 模型总是视觉模型，图片基本是给你看画面 |
+| `off` | 完全不碰，原图按原样交给模型 | 模型总是支持看图，且你要自己决定 |
+
+`auto` 的「文字很密」判定：去掉空白后 ≥ `autoOcrDenseChars`（默认 300）**且**行数 ≥ `autoOcrDenseLines`（默认 10）。两条同时满足才算——一张长条聊天截图行数很多但字数少，不会被换成文字。判定用的是本地预识别（0.2–2.7 秒/张，同一附件只算一次），识别失败就按原图发送，不会往对话里写一行「OCR 失败」。
+
+**代码截图例外**：即使字数够了，只要 ≥30% 的行长得像源码（`const`/`return`/以 `;` `{` `}` 结尾/`=>` 之类），也留原图。理由是 OCR 会把行号混进正文、丢掉 `{` 和缩进，模型读一段被拆坏的代码比直接看图更差。判据只看行的形状、不看语言，英文试卷照常识别；不想要这个例外就设 `autoOcrDetectCode: false`。
+
+**带图形的整页题也例外**：几何题、化学图表、表格在 OCR 文字里会整块消失，只剩题干。worker 会把每一行文字框铺到 32×32 网格上，统计「文字包围盒内部没有任何文字覆盖的格子」占比——纯文字题页实测 0.28～0.34，带图/表题页 0.61～0.72，中间取 0.45 当分界（两侧各留 0.11 以上余量），超过就留原图。不想要这个例外就设 `autoOcrDetectFigures: false`。
+
+### 阈值怎么调（`ocr_status` 里看）
+
+`ocr_status` 在 `auto` 模式下多一行「最近判定」，例如：
+
+```
+最近判定：图片 1：623 字 / 27 行　置信 0.96　空白 34%　1.3s → 换文字；图片 2：302 字 / 32 行　置信 0.94　空白 67%　1.0s → 原图（页面含图形/表格）
+```
+
+数字来自引擎的真实版面统计：字符数（去空白）、行数、平均识别置信度、`holeRatio`（空白占比），另外 worker 还会给出 `coverage`（所有文字行外框面积 / 全图面积）和原图宽高。判定错了两边都能改：
+
+- 考题截图**没**被换成文字 → 把 `autoOcrDenseChars` / `autoOcrDenseLines` 调小；
+- 想看画面的截图**被**换成了文字 → 调大，或把 `autoOcr` 改成 `smart`，或关掉对应的例外开关。
+
+本机 10 张 1280×900 样本的实测（`auto` 默认参数下的落点，数字由真实引擎跑出）：
+
+| 样本 | 字符 | 行 | 置信 | 空白占比 | 默认判定 | 期望 |
+|---|---|---|---|---|---|---|
+| 整页数学题（10+ 题） | 623 | 27 | 0.955 | 34% | 换文字 | 换文字 ✅ |
+| 纯文字题页（对照组） | 749 | 24 | 0.971 | 28% | 换文字 | 换文字 ✅ |
+| 一屏代码 | 394 | 23 | 0.958 | 53% | 原图（代码） | 原图 ✅ |
+| 几何题页（带三角形/圆） | 302 | 32 | 0.941 | 67% | 原图（含图） | 原图 ✅ |
+| 化学/统计题页（带图表） | 366 | 33 | 0.974 | 61% | 原图（含图） | 原图 ✅ |
+| 表格题页 | 312 | 55 | 0.995 | 64% | 原图（含表） | 原图 ✅ |
+| 长条聊天 | 151 | 22 | 0.995 | 72% | 原图 | 原图 ✅ |
+| 设置界面 | 80 | 22 | 0.997 | 84% | 原图 | 原图 ✅ |
+| 单道题 | 77 | 5 | 0.912 | 54% | 原图 | 原图 ✅ |
+| 大标题图 | 12 | 1 | 1.000 | 0% | 原图 | 原图 ✅ |
+
+样本与原始数据在 `D:\开发\ocr-bench\`（`make-images.ps1` / `metrics.json` / `report.md`）和 `D:\开发\ocr-bench\figures\`（带图样本）。
+
+`coverage` 只作诊断，不参与判定：照片拍试卷时纸张只占画面一部分，用它当门槛会把该 OCR 的图误判成「看画面」；而大标题图的 coverage 反而很高。
+
+平均置信度低于 0.85 时，注入的文字块会多一句「平均识别置信度偏低，数字/公式可能有误」，让模型对这些数字更谨慎（模糊照片、手写常见）。
+
+- `smart` / `auto` 判定的是**当前这次请求所选模型**（`agent/pre-step` 的 `modelSelection`）。能看图的结论来自准入检查时对 `llm.resolveModelInfo` 的真实解析，按 `provider/model` 缓存；只有没记录过的模型才补一次解析，解析失败按纯文本处理（宁可多转一次文字，也不要让端点报错）。
+- 纯文本模型也能收图：除 `off` 外，插件会给 `llm.resolveModelInfo` 声明的 `inputModalities` 补上 `image` 放行准入，再把图片块改写掉，模型实际收到的仍然是文字。
+- 代价：换成文字后模型看不到版面、公式与图表这类**视觉信息**。要它看图就选 `auto`（只转真正的整页文档）或 `smart`。
+- 单条消息最多自动识别 `autoOcrMaxImages` 张，每张最多 `autoOcrMaxChars` 字符，超出的图替换成占位文字；模型能看图时超出的图照原样发送。
 
 ```yaml
 - id: ocr-light
   config:
-    autoOcr: always        # always | off
+    autoOcr: auto          # always | auto | smart | off
+    autoOcrDenseChars: 300 # auto 模式：判「文字很密」的字符数
+    autoOcrDenseLines: 10  # auto 模式：判「文字很密」的行数
+    autoOcrDetectCode: true    # auto 模式：代码截图留原图
+    autoOcrDetectFigures: true # auto 模式：带图形/表格的页留原图
     autoOcrMaxImages: 8
     autoOcrMaxChars: 12000
 ```
@@ -56,15 +108,17 @@ light-ocr 的原生 onnxruntime 扩展在 **Electron 进程里会直接崩掉**�
 
 ## 安装
 
+从工坊市场或 npm 安装（推荐，会自动改 profile 并挂上条目）：
+
 ```bash
-dsh plugin --profile desktop add github:Lee2277-t/dsh-ocr-light
+dsh plugin --profile desktop add dsh-ocr-light
 ```
 
-桌面版 profile 被 Electron 独占时，`dsh plugin` 命令会拒绝，插件目录是 `D:\dsh-plugins\dsh-ocr-light`（link 安装），按下面手工装（等同市场内部做的事）：
+本机是 link 安装（插件目录 `D:\plugins\dsh-ocr-light`）。桌面版 profile 被 Electron 独占时 `dsh plugin` 会拒绝，那时按下面手工装（等同市场内部做的事）：
 
 ```powershell
 # 1) 装插件自己的依赖（light-ocr ~30 MB 模型 + 平台二进制；pnp 装一次即可）
-cd D:\dsh-plugins\dsh-ocr-light
+cd D:\plugins\dsh-ocr-light
 pnpm install
 
 # 2) profile/package.json 里加依赖
@@ -73,7 +127,7 @@ pnpm install
 # 3) profile/package.json 的 dsh.profile.bundles 里加 "dsh-ocr-light"
 
 # 4) 在 profile 目录跑一次安装，把 link 挂上
-pnpm install --dir "%USERPROFILE%\AppData\Roaming\dsh\profiles\desktop"
+pnpm install --dir "D:\迁移自C盘\第四批\dsh\profiles\desktop"
 
 # 5) 重启 DSH（host 插件在启动时装载）
 ```
@@ -99,7 +153,12 @@ pnpm install --dir "%USERPROFILE%\AppData\Roaming\dsh\profiles\desktop"
     timeoutMs: 120000
     idleTimeoutMs: 600000
     nodeBin: ""         # 留空自动找 DSH 自带 node.exe
-    autoOcr: always     # always | off（粘贴图是否自动换成文字）
+    autoOcr: auto       # always | auto | smart | off（粘贴图是否自动换成文字）
+    autoOcrDenseChars: 300  # auto 模式：判「文字很密」的字符数
+    autoOcrDenseLines: 10   # auto 模式：判「文字很密」的行数
+    autoOcrDetectCode: true    # auto 模式：代码截图留原图
+    autoOcrDetectFigures: true # auto 模式：带图形/表格的页留原图
+    warmup: false       # 插件加载时先拉起 worker（第一张图不用等模型加载）
     autoOcrMaxImages: 8
     autoOcrMaxChars: 12000
 ```
@@ -109,9 +168,13 @@ pnpm install --dir "%USERPROFILE%\AppData\Roaming\dsh\profiles\desktop"
 先调 `ocr_status`：
 
 - **worker 一直 starting / 无法启动 Node**：把 `nodeBin` 指到一个可用的 `node.exe`（必须是普通 Node 22+，不能是 Electron）。
+- **`smart` 下图片还是被转成了文字**：调 `ocr_status` 看「已知模型能力」那一行——它列出每个路由实际声明的能力；显示「纯文本」就是这个模型的适配器没声明 `image`，换一个视觉模型即可。
+- **`auto` 下题目图没被转文字**：说明识别出的字太少（图太糊、字号太小，或不是整页文档），调小 `autoOcrDenseChars` / `autoOcrDenseLines`；反过来，普通截图被误转了就调大。
+- **`auto` 下普通截图被转成了文字**：同上，把两个阈值调大（比如 600 / 16）。
 - **OCR 超时**：页数多时用 `pages` 分段，或调大 `timeoutMs`。
 - **WebGPU 报错**：`provider: cpu`。
-- **WebP/GIF 识别不了**：light-ocr 只接受 PNG/JPEG/PDF，先转成 PNG。
+- **BMP / TIFF / WebP / GIF 识别不了**：引擎只解 PNG/JPEG，工具会直接告诉你去另存为 PNG（不会抛引擎原文）。
+- **第一张图等很久**：冷启动要加载模型，约 2 秒。设 `warmup: true` 让插件加载时就把 worker 拉起来，第一张图直接可用（代价是常驻一个 Node 进程，空闲到 `idleTimeoutMs` 才退出）。
 
 ## 许可
 

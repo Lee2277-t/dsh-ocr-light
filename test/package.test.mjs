@@ -12,11 +12,8 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 
-// fileURLToPath keeps non-ASCII paths intact: URL.pathname keeps %-encoding, so a
-// checkout under D:\开发\... turned every read below into ENOENT on an escaped path.
-const root = fileURLToPath(new URL('..', import.meta.url))
+const root = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/u, '$1')
 const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 
 test('package.json names the package and declares a bundle patch', () => {
@@ -102,4 +99,16 @@ test('README says what the plugin does and how to install it', () => {
   const readme = readFileSync(join(root, 'README.md'), 'utf8')
   assert.ok(readme.length > 500, 'README 太短')
   assert.match(readme, /install|安装/iu, 'README 没有安装说明')
+})
+
+test('package.json can be installed by the market and by npm', () => {
+  // 这些字段缺了不影响本机运行，但会影响发布：仓库地址、作者、npm test、
+  // 以及 CHANGELOG 有没有随包发出去（市场审核会看这几样）。
+  assert.match(String(manifest.repository?.url ?? ''), /github\.com/iu, '缺 repository')
+  assert.equal(typeof manifest.author, 'string', '缺 author')
+  assert.equal(manifest.scripts?.test, 'node --test', '缺 npm test')
+  assert.ok((manifest.files ?? []).includes('CHANGELOG.md'), 'CHANGELOG 没进 files')
+  assert.ok(existsSync(join(root, 'CHANGELOG.md')), 'CHANGELOG.md 不存在')
+  const changelog = readFileSync(join(root, 'CHANGELOG.md'), 'utf8')
+  assert.ok(changelog.includes(`## ${manifest.version}`), `CHANGELOG 没有 ${manifest.version} 段落`)
 })

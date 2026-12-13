@@ -39,17 +39,46 @@ export const Config = Schema.object({
     .description('worker 空闲多久后退出（毫秒），释放内存。设为 0 表示常驻。'),
   nodeBin: Schema.string().default('')
     .description('可选：指定运行 worker 的 node.exe 绝对路径。留空自动探测 DSH 自带的 Node。'),
-  autoOcr: Schema.union(['off', 'always']).default('always')
-    .description('粘贴/附加的图片在进入模型请求前自动替换成 OCR 文字，省掉图片 token。always=所有图片都转文字（推荐，会丢失版面/图形信息）；off=保持原样，只在模型主动调工具时 OCR。'),
+  autoOcr: Schema.union(['off', 'always', 'smart', 'auto']).default('always')
+    .description('粘贴/附加的图片在进入模型请求前怎么处理。always=所有图片都转成 OCR 文字（默认，省图片 token，但丢掉版面/图形信息）；smart=模型自己能看图就原图直发，纯文本模型才转文字；auto=模型能看图时再看内容，文字很密（题目、合同、整页文档）才转文字，只是张截图要看画面就原图直发；off=完全不碰，原图按原样交给模型。'),
   autoOcrMaxImages: Schema.number().default(8)
-    .description('单条消息最多自动 OCR 几张图片，超出的替换为占位文字。'),
+    .description('单条消息最多自动 OCR 几张图片，超出的替换为占位文字（模型能看图时改为原图照发）。'),
   autoOcrMaxChars: Schema.number().default(12000)
     .description('每张图片自动 OCR 后最多注入多少字符。'),
+  autoOcrDenseChars: Schema.number().default(300)
+    .description('auto 模式判定「文字很密」的最小字符数（去掉空白后统计）。一页题目通常 1000+，普通界面截图常在 200 以内。'),
+  autoOcrDenseLines: Schema.number().default(10)
+    .description('auto 模式判定「文字很密」的最小行数。字符数和行数同时达标才算密——宁可把图发给模型，也不要把一张该看的截图换成文字。'),
+  autoOcrDetectCode: Schema.boolean().default(true)
+    .description('auto 模式把代码截图当普通截图（原图直发）：行号、缩进、括号在 OCR 文本里会坏掉，看图比读被拆坏的代码更准。关掉则和别的密文字图一样转成文字。'),
+  autoOcrDetectFigures: Schema.boolean().default(true)
+    .description('auto 模式把「带图形的整页题」当普通截图（原图直发）：几何图、图表、表格在 OCR 文字里会整块消失。关掉则只要文字够密就转文字。'),
+  warmup: Schema.boolean().default(false)
+    .description('插件加载后先把 OCR worker 拉起来（约 2 秒，常驻到空闲超时），第一张图不用再等模型加载。没开就是第一次用时才启动。'),
 })
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url))
 const WORKER_PATH = path.join(PLUGIN_DIR, 'worker.mjs')
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp'])
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'package.json'), 'utf8')).version ?? ''
+  } catch {
+    return ''
+  }
+})()
+// 引擎只解 PNG/JPEG；这两个以外的图片格式逐条给可执行的提示，而不是抛引擎原文。
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg'])
+const UNSUPPORTED_IMAGE_EXTS = new Map([
+  ['.bmp', 'BMP'],
+  ['.tif', 'TIFF'],
+  ['.tiff', 'TIFF'],
+  ['.webp', 'WebP'],
+  ['.gif', 'GIF'],
+  ['.heic', 'HEIC'],
+  ['.avif', 'AVIF'],
+  ['.ico', 'ICO'],
+])
+const CONVERT_TO_PNG_HINT = 'OCR 引擎只解 PNG/JPEG；用系统「画图」或截图工具另存为 PNG 再试。'
 const PDF_EXTS = new Set(['.pdf'])
 const MAX_CHARS_CAP = 400000
 const MIN_TIMEOUT_MS = 5000
@@ -126,6 +155,7 @@ class OcrWorker {
     this.idleTimer = null
     this.nodeBin = null
     this.terminalError = null
+    this.version = null
     this.chain = Promise.resolve()
   }
 
@@ -195,9 +225,12 @@ class OcrWorker {
       return
     }
     if (message.type === 'ready') {
+      this.version = message.version
       this.readyResolve?.({ version: message.version, pdf: message.pdf })
       this.readyResolve = null
       this.readyReject = null
+      // 就绪后不再「启动中」：state() 靠这个字段区分 starting / ready。
+      this.ready = null
       this.touchIdle()
       return
     }
@@ -355,6 +388,18 @@ function formatPages(pages) {
   return pages.map((page) => `--- 第 ${page.index + 1} 页 ---\n${page.text}`).join('\n\n')
 }
 
+// 引擎对非 PNG/JPEG 只会回一句 "Input is not a supported JPEG or PNG image"，
+// 对用户没有可操作性；换成「这是什么格式、该怎么办」。
+export function explainOcrError(error, filePath = '') {
+  const message = String(error?.message ?? error)
+  if (/not a supported JPEG or PNG/iu.test(message)) {
+    const ext = filePath === '' ? '' : path.extname(String(filePath)).toLowerCase()
+    const label = ext === '' ? '这张图' : (UNSUPPORTED_IMAGE_EXTS.get(ext) ?? `${ext} 图`)
+    return `${label}不是 PNG/JPEG，OCR 引擎解不了。${CONVERT_TO_PNG_HINT}`
+  }
+  return message
+}
+
 // ---------------------------------------------------------------- auto OCR
 // 粘贴/附加的图片在进入模型请求前换成 OCR 文字。做两件事：
 //   1) 包装 llm.resolveModelInfo，给声明的 inputModalities 补上 image，
@@ -362,8 +407,88 @@ function formatPages(pages) {
 //   2) 在 agent/pre-step 里把 image 内容块改写成 text 块。
 // 图片按 attachmentId 缓存，历史消息每轮重新投影时不会重复识别。
 
-function autoOcrMode(settings) {
-  return settings.autoOcr === 'off' ? 'off' : 'always'
+// autoOcrMode / modelAcceptsImages / createModalityTracker / isDenseDocument 是
+// 自动 OCR 的判定核心，不依赖宿主，导出给 test 直接跑。
+export function autoOcrMode(settings) {
+  if (settings.autoOcr === 'off') return 'off'
+  if (settings.autoOcr === 'smart') return 'smart'
+  if (settings.autoOcr === 'auto') return 'auto'
+  return 'always'
+}
+
+const MODALITY_CACHE_LIMIT = 128
+
+// 模型自己能不能看图：只有明确声明了 image 才算能。声明缺失（info 里没有
+// inputModalities）按纯文本处理——宁可多转一次文字，也不要把图片发给一个
+// 可能直接报错的端点。
+export function modelAcceptsImages(info) {
+  return Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+}
+
+// 文字量：字符数按去空白统计，行数优先用引擎给的（引擎按行合并，比 text 里的
+// 换行更准）。判定和诊断都走这一个函数，两处数字才不会对不上。
+export function measureDocument(text, lineCount) {
+  const body = String(text ?? '')
+  return {
+    characters: body.replace(/\s+/gu, '').length,
+    lines: Number.isFinite(lineCount)
+      ? lineCount
+      : body.split('\n').filter((line) => line.trim() !== '').length,
+  }
+}
+
+// 一张代码截图值不值得换成文字？不值得：行号会混进正文，`{`、`;`、缩进这类
+// 结构信息 OCR 常常丢，模型读一段被拆坏的代码比直接看图更差。判据是「有多少行
+// 长得像代码」，不按语言，也不看中文占比（英文试卷同样要被识别）。
+const CODE_LINE = /(^|\s)(import|export|const|let|var|function|return|class|def|if|elif|else|for|while|public|private|static|async|await|try|catch)\b|[;{}]\s*$|=>|console\.|require\(/u
+
+export function looksLikeCode(text, { ratio = 0.3 } = {}) {
+  const lines = String(text ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '')
+  if (lines.length === 0) return false
+  const hits = lines.filter((line) => CODE_LINE.test(line)).length
+  return hits / lines.length >= Math.max(0.05, ratio)
+}
+
+// 这张图是不是「一整页文字」（题目、合同、扫描件）：要把图和文字一起看，字符和
+// 行数都得够。只满足一条不算——一张长条聊天截图行数很多但字数少，把它换成文字
+// 反而丢掉了你想看的东西。
+export function isDenseDocument(text, lineCount, { chars = 300, lines = 10 } = {}) {
+  const measured = measureDocument(text, lineCount)
+  return measured.characters >= Math.max(1, chars) && measured.lines >= Math.max(1, lines)
+}
+
+// 记录「哪个模型自己能看图」。提交图片时的准入检查一定会为当前模型调用一次
+// llm.resolveModelInfo，所以到 pre-step 时通常已有答案，不必再问适配器；没记录
+// 过的模型（冷启动、子代理、刚切换的路由）由调用方补一次解析。
+export function createModalityTracker(limit = MODALITY_CACHE_LIMIT) {
+  const cache = new Map()
+  const keyOf = (provider, model) => `${provider}\u0000${model}`
+  return {
+    record(provider, model, info) {
+      if (typeof provider !== 'string' || typeof model !== 'string') return
+      const key = keyOf(provider, model)
+      cache.delete(key)
+      cache.set(key, modelAcceptsImages(info))
+      while (cache.size > Math.max(1, limit)) cache.delete(cache.keys().next().value)
+    },
+    /** true/false = 已知这个模型能不能看图；null = 还没解析过这个模型。 */
+    nativeImage(selection) {
+      if (selection === null || typeof selection !== 'object') return null
+      const { provider, model } = selection
+      if (typeof provider !== 'string' || typeof model !== 'string') return null
+      const hit = cache.get(keyOf(provider, model))
+      return hit === undefined ? null : hit
+    },
+    /** ocr_status 用：目前已经知道看图能力的路由，最近的排在后面。 */
+    entries() {
+      const out = []
+      for (const [key, acceptsImages] of cache) {
+        const [provider, model] = key.split('\u0000')
+        out.push({ provider, model, acceptsImages })
+      }
+      return out
+    },
+  }
 }
 
 function attachmentCacheKey(ref) {
@@ -371,13 +496,35 @@ function attachmentCacheKey(ref) {
   return ref.attachmentId ?? ref.id ?? ref.digest ?? JSON.stringify(ref)
 }
 
-function formatAutoOcrText(index, text) {
+// 平均置信度低于这个值时，文字块会注明「可能不准」——模型对数字和公式会更谨慎。
+const LOW_CONFIDENCE = 0.85
+
+// 文字包围盒内部的空白格子占比。实测：纯文字题页 0.28~0.31，带几何图/图表/
+// 表格的题页 0.61~0.67，中间留 0.45 当分界，两侧都有 0.14 以上余量。
+const FIGURE_HOLE_RATIO = 0.45
+
+function formatAutoOcrText(index, text, { lowConfidence = false } = {}) {
   const body = String(text ?? '').trim()
-  if (body === '') return `[图片 ${index}：本地 OCR 未识别到文字]`
-  return `[图片 ${index} 的 OCR 文字（本地 PP-OCRv6，未发送原图）]\n${body}\n[/图片 ${index}]`
+  const hint = lowConfidence ? '；平均识别置信度偏低，数字/公式可能有误' : ''
+  if (body === '') return `[图片 ${index}：本地 OCR 未识别到文字${hint}]`
+  return `[图片 ${index} 的 OCR 文字（本地 PP-OCRv6，未发送原图${hint}）]\n${body}\n[/图片 ${index}]`
 }
 
-function createAutoOcrRuntime({ worker, attachments, settings, logger }) {
+// 记录 auto 模式最近几次判定，ocr_status 打出来，方便判断阈值该往哪边调。
+export function createDecisionLog(limit = 8) {
+  const entries = []
+  return {
+    push(entry) {
+      entries.push(entry)
+      while (entries.length > Math.max(1, limit)) entries.shift()
+    },
+    entries() {
+      return [...entries]
+    },
+  }
+}
+
+export function createAutoOcrRuntime({ worker, attachments, settings, logger, decisions = null }) {
   const cache = new Map()
   const cacheLimit = 200
 
@@ -387,6 +534,7 @@ function createAutoOcrRuntime({ worker, attachments, settings, logger }) {
     while (cache.size > cacheLimit) cache.delete(cache.keys().next().value)
   }
 
+  // 返回 { text, lineCount }：auto 模式要先看文字量，再决定要不要替换。
   async function ocrAttachment(ref, signal) {
     const key = attachmentCacheKey(ref)
     if (cache.has(key)) return cache.get(key)
@@ -408,8 +556,17 @@ function createAutoOcrRuntime({ worker, attachments, settings, logger }) {
       }
       const result = await worker.request({ op: 'image', path: hostPath }, signal)
       const text = String(result?.text ?? '')
-      remember(key, text)
-      return text
+      const value = {
+        text,
+        lineCount: Number.isFinite(result?.lineCount) ? Number(result.lineCount) : undefined,
+        characters: Number.isFinite(result?.characters) ? Number(result.characters) : undefined,
+        meanConfidence: Number.isFinite(result?.meanConfidence) ? Number(result.meanConfidence) : undefined,
+        coverage: Number.isFinite(result?.coverage) ? Number(result.coverage) : undefined,
+        holeRatio: Number.isFinite(result?.holeRatio) ? Number(result.holeRatio) : undefined,
+        elapsedMs: Number.isFinite(result?.elapsedMs) ? Number(result.elapsedMs) : undefined,
+      }
+      remember(key, value)
+      return value
     } finally {
       if (tempPath) {
         fs.promises.unlink(tempPath).catch(() => {})
@@ -417,10 +574,21 @@ function createAutoOcrRuntime({ worker, attachments, settings, logger }) {
     }
   }
 
-  async function rewriteMessages(messages, signal) {
+  /**
+   * @param policy.visionModel 本次请求的模型自己看得见图（false 时一律换成文字）
+   * @param policy.denseOnly   只在文字很密时才换（auto 模式 + 模型能看图）
+   */
+  async function rewriteMessages(messages, signal, policy = {}) {
+    const visionModel = policy.visionModel === true
+    const denseOnly = visionModel && policy.denseOnly === true
+    // 模型自己看得见图、又不要求判密度：一张图都不用识别，原样交回去。
+    if (visionModel && !denseOnly) return messages
     const maxImages = Math.max(1, Math.min(32, Number(settings.autoOcrMaxImages) || 8))
     const maxChars = Math.max(1000, Math.min(MAX_CHARS_CAP, Number(settings.autoOcrMaxChars) || 12000))
-    let changed = false
+    const thresholds = {
+      chars: Math.max(1, Number(settings.autoOcrDenseChars) || 300),
+      lines: Math.max(1, Number(settings.autoOcrDenseLines) || 10),
+    }
     const rewritten = []
     for (const message of messages) {
       const content = message?.content
@@ -428,7 +596,6 @@ function createAutoOcrRuntime({ worker, attachments, settings, logger }) {
         rewritten.push(message)
         continue
       }
-      changed = true
       const nextContent = []
       let index = 0
       for (const block of content) {
@@ -439,33 +606,87 @@ function createAutoOcrRuntime({ worker, attachments, settings, logger }) {
         index += 1
         signal?.throwIfAborted()
         if (index > maxImages) {
-          nextContent.push({ type: 'text', text: `[图片 ${index}：超过单条消息自动 OCR 上限（${maxImages} 张），未识别]` })
+          // 模型自己看得见图时，超上限的图原样留着：不 OCR 就没有成本。
+          nextContent.push(visionModel
+            ? block
+            : { type: 'text', text: `[图片 ${index}：超过单条消息自动 OCR 上限（${maxImages} 张），未识别]` })
           continue
         }
         if (!block.attachment) {
           nextContent.push({ type: 'text', text: `[图片 ${index}：附件引用缺失，无法识别]` })
           continue
         }
+        let measured
         try {
-          const text = await ocrAttachment(block.attachment, signal)
-          const limited = truncate(text, maxChars)
-          nextContent.push({ type: 'text', text: formatAutoOcrText(index, limited.text) })
+          measured = await ocrAttachment(block.attachment, signal)
         } catch (error) {
           if (error?.name === 'AbortError') throw error
-          logger?.warn?.(`dsh-ocr-light: 自动 OCR 图片 ${index} 失败：${error?.message ?? error}`)
-          nextContent.push({ type: 'text', text: `[图片 ${index}：本地 OCR 失败（${error?.message ?? error}），原图未发送]` })
+          const reason = explainOcrError(error)
+          // auto 模式下识别失败只是「判断不了密不密」，那就把原图交给模型。
+          if (denseOnly) {
+            logger?.debug?.(`dsh-ocr-light: 图片 ${index} 预识别失败，按原图发送：${reason}`)
+            nextContent.push(block)
+            continue
+          }
+          logger?.warn?.(`dsh-ocr-light: 自动 OCR 图片 ${index} 失败：${reason}`)
+          nextContent.push({ type: 'text', text: `[图片 ${index}：本地 OCR 失败（${reason}），原图未发送]` })
+          continue
         }
+        const denseText = isDenseDocument(measured.text, measured.lineCount, thresholds)
+        // 代码截图即使字很多也留原图：被拆坏的代码比一张图更难读。
+        const skipForCode = denseOnly && settings.autoOcrDetectCode !== false && looksLikeCode(measured.text)
+        // 整页题目里带着几何图/图表/表格：文字包围盒内部有大片空白，OCR 只会留下题干、
+        // 把图丢掉，这种情况也留原图。
+        const figureHole = Number.isFinite(measured.holeRatio) && measured.holeRatio >= FIGURE_HOLE_RATIO
+        const skipForFigure = denseOnly && settings.autoOcrDetectFigures !== false && figureHole
+        if (denseOnly) {
+          const stats = measureDocument(measured.text, measured.lineCount)
+          decisions?.push({
+            index,
+            characters: stats.characters,
+            lines: stats.lines,
+            confidence: measured.meanConfidence,
+            coverage: measured.coverage,
+            holeRatio: measured.holeRatio,
+            elapsedMs: measured.elapsedMs,
+            dense: denseText && !skipForCode && !skipForFigure,
+            ...skipForCode ? { reason: '代码截图' } : {},
+            ...!skipForCode && skipForFigure ? { reason: '页面含图形/表格' } : {},
+          })
+        }
+        if (denseOnly && (!denseText || skipForCode || skipForFigure)) {
+          nextContent.push(block)
+          continue
+        }
+        const limited = truncate(measured.text, maxChars)
+        const lowConfidence = Number.isFinite(measured.meanConfidence) && measured.meanConfidence < LOW_CONFIDENCE
+        nextContent.push({ type: 'text', text: formatAutoOcrText(index, limited.text, { lowConfidence }) })
+      }
+      // 整条消息的图都原样留着：交回原对象，上层就不会以为发生了改写。
+      if (nextContent.length === content.length && nextContent.every((block, at) => block === content[at])) {
+        rewritten.push(message)
+        continue
       }
       rewritten.push({ ...message, content: nextContent })
     }
-    return changed ? rewritten : messages
+    // 一张图都没换（模型能看图、图又不够密）时交回原数组，上层据此判断「无需改写」。
+    if (rewritten.length === messages.length && rewritten.every((message, at) => message === messages[at])) {
+      return messages
+    }
+    return rewritten
   }
 
   return { rewriteMessages }
 }
 
-function installAutoOcr(ctx, settings, worker, logger) {
-  if (autoOcrMode(settings) === 'off') return
+function installAutoOcr(ctx, settings, worker, logger, modalities, decisions) {
+  const mode = autoOcrMode(settings)
+  if (mode === 'off') return
+
+  // 这个记录由 apply 持有，ocr_status 也读得到，用来回答「为什么这张图还是被转成了文字」。
+  // 判定「这个模型自己能不能看图」必须用没被下面改写的原函数问，否则问到的永远是
+  // 补过 image 的结果。
+  let resolveModelInfo
 
   // 1) 准入桥：让声明为纯文本的模型也能收到图片消息（之后会被下面的钩子换成文字）。
   ctx.inject(['llm'], (llmCtx) => {
@@ -475,12 +696,15 @@ function installAutoOcr(ctx, settings, worker, logger) {
       return
     }
     const original = llm.resolveModelInfo
+    resolveModelInfo = (provider, model, signal) => original.call(llm, provider, model, signal)
     const bridged = async function bridgedResolveModelInfo(provider, model, signal) {
       const info = await original.call(llm, provider, model, signal)
       if (!info || typeof info !== 'object') return info
-      const modalities = Array.isArray(info.inputModalities) ? [...info.inputModalities] : []
-      if (!modalities.includes('image')) modalities.push('image')
-      return { ...info, inputModalities: modalities }
+      // 先按原样记一笔：这条记录回答的是「模型本身能不能看图」。
+      modalities.record(provider, model, info)
+      const declared = Array.isArray(info.inputModalities) ? [...info.inputModalities] : []
+      if (!declared.includes('image')) declared.push('image')
+      return { ...info, inputModalities: declared }
     }
     llm.resolveModelInfo = bridged
     if (typeof llmCtx.effect === 'function') {
@@ -490,21 +714,47 @@ function installAutoOcr(ctx, settings, worker, logger) {
     }
   })
 
-  // 2) 请求前改写：image 块 -> OCR 文字块。
+  // 2) 请求前改写：image 块 -> OCR 文字块。always 全换；smart / auto 先看模型自己
+  //    能不能看图（auto 再看图片内容密不密）。
   ctx.inject(['attachments'], (attachmentCtx) => {
     const attachments = attachmentCtx.attachments ?? attachmentCtx.get?.('attachments')
     if (!attachments) {
       logger?.warn?.('dsh-ocr-light: 附件服务不可用，粘贴图片自动 OCR 未启用')
       return
     }
-    const runtime = createAutoOcrRuntime({ worker, attachments, settings, logger })
+
+    // 这个模型自己看得见图吗？true 表示可以原图直发、不必为了「能发出去」而 OCR。
+    async function modelSeesImages(selection, signal) {
+      const known = modalities.nativeImage(selection)
+      if (known !== null) return known
+      if (typeof resolveModelInfo !== 'function') return false
+      try {
+        const info = await resolveModelInfo(selection.provider, selection.model, signal)
+        modalities.record(selection.provider, selection.model, info)
+      } catch (error) {
+        logger?.debug?.(`dsh-ocr-light: 无法确认模型 ${selection.provider}/${selection.model} 是否支持图片：${error?.message ?? error}`)
+        return false
+      }
+      return modalities.nativeImage(selection) === true
+    }
+
+    const runtime = createAutoOcrRuntime({ worker, attachments, settings, logger, decisions })
     attachmentCtx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
       if (!decision || decision.kind !== 'enter') return decision
       const messages = decision.messages
       if (!Array.isArray(messages)) return decision
       const signal = payload?.signal
-      const rewritten = await runtime.rewriteMessages(messages, signal)
+      // 只有 smart / auto 才需要问模型：always 一律换文字，off 根本没装这个钩子。
+      const visionModel = mode === 'always'
+        ? false
+        : await modelSeesImages(payload?.modelSelection, signal)
+      if (mode === 'smart' && visionModel) return decision
+      signal?.throwIfAborted()
+      const rewritten = await runtime.rewriteMessages(messages, signal, {
+        visionModel,
+        denseOnly: mode === 'auto',
+      })
       if (rewritten === messages) return decision
       return { ...decision, messages: rewritten }
     })
@@ -524,19 +774,35 @@ export function apply(ctx, config = {}) {
     autoOcr: 'always',
     autoOcrMaxImages: 8,
     autoOcrMaxChars: 12000,
+    autoOcrDenseChars: 300,
+    autoOcrDenseLines: 10,
+    autoOcrDetectCode: true,
+    autoOcrDetectFigures: true,
+    warmup: false,
     ...config,
   }
   const worker = new OcrWorker(settings, logger)
+  const modalities = createModalityTracker()
+  const decisions = createDecisionLog()
 
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => worker.dispose())
   }
 
-  installAutoOcr(ctx, settings, worker, logger)
+  // 需要就先把 worker 拉起来：模型加载约 2 秒，放在后台不挡启动。
+  if (settings.warmup) {
+    void Promise.resolve()
+      .then(() => worker.start())
+      .catch((error) => {
+        logger?.debug?.(`dsh-ocr-light: 预热 worker 失败（不影响按需识别）：${error?.message ?? error}`)
+      })
+  }
+
+  installAutoOcr(ctx, settings, worker, logger, modalities, decisions)
 
   ctx.tools.register(defineTool({
     name: 'ocr_image',
-    description: '用本机离线的 PP-OCRv6 引擎识别图片里的文字（截图、照片、票据、报错框）。不联网、不消耗额度、不走视觉模型；比让模型看图更快更省。支持 PNG/JPEG/BMP/TIFF/WebP。需要 PDF 请用 ocr_pdf。',
+    description: '用本机离线的 PP-OCRv6 引擎识别图片里的文字（截图、照片、票据、报错框）。不联网、不消耗额度、不走视觉模型；比让模型看图更快更省。只支持 PNG/JPEG（BMP/TIFF/WebP/GIF 请先另存为 PNG）。需要 PDF 请用 ocr_pdf。',
     parameters: {
       path: {
         type: 'string',
@@ -555,6 +821,10 @@ export function apply(ctx, config = {}) {
         properties: {
           text: { type: 'string', required: true },
           lineCount: { type: 'integer' },
+          characters: { type: 'integer' },
+          meanConfidence: { type: 'number' },
+          coverage: { type: 'number' },
+          holeRatio: { type: 'number' },
           engine: { type: 'string' },
           elapsedMs: { type: 'integer' },
           truncated: { type: 'boolean' },
@@ -564,22 +834,35 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       const { absolute, size } = resolveInputPath(args.path)
-      if (PDF_EXTS.has(path.extname(absolute).toLowerCase())) {
+      const ext = path.extname(absolute).toLowerCase()
+      if (PDF_EXTS.has(ext)) {
         throw new Error('这是 PDF，请改用 ocr_pdf')
       }
-      const ext = path.extname(absolute).toLowerCase()
+      if (UNSUPPORTED_IMAGE_EXTS.has(ext)) {
+        throw new Error(`${UNSUPPORTED_IMAGE_EXTS.get(ext)} 格式不支持。${CONVERT_TO_PNG_HINT}`)
+      }
       if (!IMAGE_EXTS.has(ext)) {
         throw new Error(`不支持的图片格式：${ext || '(无扩展名)'}；支持 ${[...IMAGE_EXTS].join(' ')}`)
       }
       if (size > 100 * 1024 * 1024) throw new Error('图片超过 100 MB')
-      const result = await worker.request(
-        { op: 'image', path: absolute, maxChars: settings.maxChars },
-        exec?.signal,
-      )
+      let result
+      try {
+        result = await worker.request(
+          { op: 'image', path: absolute, maxChars: settings.maxChars },
+          exec?.signal,
+        )
+      } catch (error) {
+        if (error?.name === 'AbortError') throw error
+        throw new Error(explainOcrError(error, absolute))
+      }
       const limited = truncate(result.text ?? '', args.maxChars ?? settings.maxChars)
       return {
         text: limited.text,
         lineCount: result.lineCount ?? 0,
+        characters: result.characters ?? limited.text.replace(/\s+/gu, '').length,
+        ...Number.isFinite(result.meanConfidence) ? { meanConfidence: Number(result.meanConfidence) } : {},
+        ...Number.isFinite(result.coverage) ? { coverage: Number(result.coverage) } : {},
+        ...Number.isFinite(result.holeRatio) ? { holeRatio: Number(result.holeRatio) } : {},
         engine: result.engine ?? 'ppocrv6-small',
         elapsedMs: result.elapsedMs ?? 0,
         truncated: limited.truncated,
@@ -668,12 +951,37 @@ export function apply(ctx, config = {}) {
     },
     async execute() {
       const node = worker.nodeBin ?? resolveNodeBin(settings)
+      const mode = autoOcrMode(settings)
+      const limits = `单条最多 ${settings.autoOcrMaxImages} 张 / 每张 ${settings.autoOcrMaxChars} 字符`
+      const dense = `文字 ≥${settings.autoOcrDenseChars} 字符且 ≥${settings.autoOcrDenseLines} 行`
+      const known = modalities.entries()
+      const seen = known.slice(-6).map(entry => `${entry.provider}/${entry.model}：${entry.acceptsImages ? '能看图' : '纯文本'}`)
+      const describeMode = () => {
+        if (mode === 'off') return '关闭（原图按原样发给模型）'
+        if (mode === 'always') return `开启（所有图都换文字；${limits}）`
+        if (mode === 'smart') return `按模型（能看图的模型原图直发，纯文本模型才换文字；${limits}）`
+        const exceptions = [
+          settings.autoOcrDetectCode === false ? null : '代码截图',
+          settings.autoOcrDetectFigures === false ? null : '带图形的页',
+        ].filter(Boolean)
+        return `按内容（能看图的模型：${dense} 才换文字${exceptions.length === 0 ? '' : `，${exceptions.join(' / ')}除外`}，其他原图直发；纯文本模型一律换文字；${limits}）`
+      }
+      const recent = decisions.entries().slice(-5).map(entry => {
+        const confidence = Number.isFinite(entry.confidence) ? `　置信 ${entry.confidence.toFixed(2)}` : ''
+        const hole = Number.isFinite(entry.holeRatio) ? `　空白 ${Math.round(entry.holeRatio * 100)}%` : ''
+        const took = Number.isFinite(entry.elapsedMs) ? `　${(entry.elapsedMs / 1000).toFixed(1)}s` : ''
+        const verdict = entry.dense ? '换文字' : `原图（${entry.reason ?? '文字不够密'}）`
+        return `图片 ${entry.index}：${entry.characters} 字 / ${entry.lines} 行${confidence}${hole}${took} → ${verdict}`
+      })
       const lines = [
         '本地 OCR：light-ocr（PP-OCRv6 Small，ONNX Runtime，离线）',
+        `插件版本：${PLUGIN_VERSION || '未知'}${worker.version ? `　引擎：light-ocr ${worker.version}` : ''}`,
         `worker 状态：${worker.state()}`,
         `Node：${node}`,
         `provider：${settings.provider}　PDF DPI：${settings.dpi}　超时：${settings.timeoutMs}ms`,
-        `粘贴图自动 OCR：${autoOcrMode(settings) === 'off' ? '关闭' : `开启（单条最多 ${settings.autoOcrMaxImages} 张 / 每张 ${settings.autoOcrMaxChars} 字符）`}`,
+        `粘贴图自动 OCR：${describeMode()}`,
+        ...mode === 'always' ? [] : [`已知模型能力：${seen.length === 0 ? '还没有记录（发一次图或用一次模型后会写入）' : seen.join('；')}`],
+        ...mode !== 'auto' ? [] : [`最近判定：${recent.length === 0 ? '还没有（发一张图后会写入）' : recent.join('；')}`],
         `上限：单次 ${settings.maxChars} 字符 / ${settings.maxPages} 页`,
         `worker 脚本：${WORKER_PATH}`,
       ]
