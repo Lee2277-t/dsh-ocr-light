@@ -39,8 +39,8 @@ export const Config = Schema.object({
     .description('worker 空闲多久后退出（毫秒），释放内存。设为 0 表示常驻。'),
   nodeBin: Schema.string().default('')
     .description('可选：指定运行 worker 的 node.exe 绝对路径。留空自动探测 DSH 自带的 Node。'),
-  autoOcr: Schema.union(['off', 'always', 'smart', 'auto']).default('always')
-    .description('粘贴/附加的图片在进入模型请求前怎么处理。always=所有图片都转成 OCR 文字（默认，省图片 token，但丢掉版面/图形信息）；smart=模型自己能看图就原图直发，纯文本模型才转文字；auto=模型能看图时再看内容，文字很密（题目、合同、整页文档）才转文字，只是张截图要看画面就原图直发；off=完全不碰，原图按原样交给模型。'),
+  autoOcr: Schema.union(['off', 'always', 'smart', 'auto', 'decide']).default('always')
+    .description('粘贴/附加的图片在进入模型请求前怎么处理。always=所有图片都转成 OCR 文字（默认，省图片 token，但丢掉版面/图形信息）；smart=模型自己能看图就原图直发，纯文本模型才转文字；auto=模型能看图时再看内容，文字很密（题目、合同、整页文档）才转文字，只是张截图要看画面就原图直发；decide=模型能看图时，由当前会话模型逐图判断送原图、OCR 文字还是两者都送（判定失败回落 auto 规则），纯文本模型一律换文字；off=完全不碰，原图按原样交给模型。'),
   autoOcrMaxImages: Schema.number().default(8)
     .description('单条消息最多自动 OCR 几张图片，超出的替换为占位文字（模型能看图时改为原图照发）。'),
   autoOcrMaxChars: Schema.number().default(12000)
@@ -53,6 +53,12 @@ export const Config = Schema.object({
     .description('auto 模式把代码截图当普通截图（原图直发）：行号、缩进、括号在 OCR 文本里会坏掉，看图比读被拆坏的代码更准。关掉则和别的密文字图一样转成文字。'),
   autoOcrDetectFigures: Schema.boolean().default(true)
     .description('auto 模式把「带图形的整页题」当普通截图（原图直发）：几何图、图表、表格在 OCR 文字里会整块消失。关掉则只要文字够密就转文字。'),
+  autoOcrJudgeMaxTokens: Schema.number().default(800)
+    .description('decide 模式：判定调用最多生成多少 token（含思考）。判定只需要一个很短的 JSON。'),
+  autoOcrJudgeEffort: Schema.string().default('')
+    .description('decide 模式：判定调用的 reasoning effort（如 low / high / max）。留空时按该模型声明的档位自动选最低的一档。'),
+  autoOcrJudgeTimeoutMs: Schema.number().default(45000)
+    .description('decide 模式：单张图片的判定超时（毫秒）。超时或调用失败都会回落 auto 规则，不挡用户消息。'),
   warmup: Schema.boolean().default(false)
     .description('插件加载后先把 OCR worker 拉起来（约 2 秒，常驻到空闲超时），第一张图不用再等模型加载。没开就是第一次用时才启动。'),
 })
@@ -413,6 +419,7 @@ export function autoOcrMode(settings) {
   if (settings.autoOcr === 'off') return 'off'
   if (settings.autoOcr === 'smart') return 'smart'
   if (settings.autoOcr === 'auto') return 'auto'
+  if (settings.autoOcr === 'decide') return 'decide'
   return 'always'
 }
 
@@ -455,6 +462,186 @@ export function looksLikeCode(text, { ratio = 0.3 } = {}) {
 export function isDenseDocument(text, lineCount, { chars = 300, lines = 10 } = {}) {
   const measured = measureDocument(text, lineCount)
   return measured.characters >= Math.max(1, chars) && measured.lines >= Math.max(1, lines)
+}
+
+export const JUDGE_ROUTES = ['ocr', 'vision', 'both']
+
+export const JUDGE_SYSTEM_PROMPT = [
+  '你是图片输入路由判定器。你要判断主模型为了完成用户的事，应该怎样使用这张图片和它的本地 OCR 结果。',
+  '只能输出一个 JSON 对象，格式：{"route":"ocr|vision|both","reason":"不超过 30 个字"}。不要输出别的文字。',
+  'route 的含义：',
+  '- "vision"：原图的版式、位置、图形、颜色、界面、聊天或代码结构本身是必要信息，OCR 文字会把它丢掉。代码截图、UI/聊天截图、照片、图表/几何图/示意图、手写体通常选它。',
+  '- "ocr"：图片就是一页或一段纯文字，文字本身是全部信息，OCR 干净且置信度高，没有需要看原图的图形或版式。题干、合同、扫描文档、纯文字截图通常选它。',
+  '- "both"：既要 OCR 的逐字文本，又要原图的版面/图形/图表来核对或理解；或者 OCR 置信度偏低、页面带图形/表格但文字仍很有用。整页带图题、图文混排、复杂表格通常选它。',
+  '看不清或拿不准时不要猜；优先选能保证准确性的方式，但不要一上来就给两种输入。',
+].join('\n')
+
+/**
+ * 判定模型要求的 JSON 只有 route 一个关键字段。模型偶尔会包一层 ```json
+ * 或前后多说一句话，这里只接受能解析出的 route，接受不了就返回 null 交给兜底。
+ */
+export function parseRouteDecision(value) {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (raw === '') return null
+  const candidates = [raw]
+  const object = raw.match(/\{[\s\S]*\}/u)
+  if (object) candidates.push(object[0])
+  for (const candidate of candidates) {
+    let parsed
+    try {
+      parsed = JSON.parse(candidate.replace(/^```(?:json)?\s*|\s*```$/giu, '').trim())
+    } catch {
+      continue
+    }
+    if (parsed === null || typeof parsed !== 'object') continue
+    const route = typeof parsed.route === 'string' ? parsed.route.trim().toLowerCase() : ''
+    if (!JUDGE_ROUTES.includes(route)) continue
+    const reason = typeof parsed.reason === 'string' ? parsed.reason.trim().replace(/\s+/gu, ' ').slice(0, 120) : ''
+    return { route, reason }
+  }
+  return null
+}
+
+export function chooseJudgeEffort(info, override) {
+  if (typeof override === 'string' && override.trim() !== '') return override.trim()
+  const efforts = Array.isArray(info?.reasoning?.efforts)
+    ? info.reasoning.efforts
+        .map((entry) => typeof entry === 'string' ? entry : entry?.id)
+        .filter((id) => typeof id === 'string' && id !== '')
+    : []
+  for (const preferred of ['low', 'minimal', 'none', 'off', 'medium', 'high', 'max']) {
+    if (efforts.includes(preferred)) return preferred
+  }
+  return undefined
+}
+
+export function buildJudgePrompt(measured, { excerptChars = 1200 } = {}) {
+  const text = String(measured?.text ?? '')
+  const stats = measureDocument(text, measured?.lineCount)
+  const confidence = Number.isFinite(measured?.meanConfidence)
+    ? measured.meanConfidence.toFixed(3)
+    : '未知'
+  const coverage = Number.isFinite(measured?.coverage)
+    ? `${(measured.coverage * 100).toFixed(1)}%`
+    : '未知'
+  const hole = Number.isFinite(measured?.holeRatio)
+    ? `${Math.round(measured.holeRatio * 100)}%`
+    : '未知'
+  const averageLine = stats.lines > 0 ? (stats.characters / stats.lines).toFixed(1) : '0'
+  const excerpt = text.trim().slice(0, Math.max(0, excerptChars))
+  const lines = [
+    '本地 OCR 统计（仅用于辅助判定，不是用户问题）：',
+    `- 去空白字符数：${stats.characters}`,
+    `- OCR 行数：${stats.lines}`,
+    `- 行均长：${averageLine}`,
+    `- 平均置信度：${confidence}`,
+    `- 文字框覆盖面积：${coverage}`,
+    `- 文字框内部空白占比：${hole}`,
+    `- 看起来像代码：${looksLikeCode(text) ? '是' : '否'}`,
+  ]
+  if (excerpt !== '') {
+    const truncated = text.trim().length > excerptChars ? '（已截断）' : ''
+    lines.push(`- OCR 文本片段${truncated}：\n<<<\n${excerpt}\n>>>`)
+  }
+  lines.push('请结合上面的原图和统计，只输出 JSON。')
+  return lines.join('\n')
+}
+
+/**
+ * 用一个 LLM 判定单张图片的送法。llm/stream 是宿主服务；这里只负责组装
+ * 请求、限时和解析。任何异常都抛给运行时，由它回落 auto 启发式。
+ */
+export function createLlmJudge({ getLlm, getModelInfo, settings = {}, logger } = {}) {
+  const infoCache = new Map()
+  async function modelInfo(provider, model, signal) {
+    if (typeof getModelInfo !== 'function') return undefined
+    const key = `${provider}\u0000${model}`
+    if (infoCache.has(key)) return infoCache.get(key)
+    const pending = Promise.resolve().then(() => getModelInfo(provider, model, signal))
+    infoCache.set(key, pending)
+    try {
+      const value = await pending
+      // 没取到信息不等于「这个模型没有 effort 档位」：不缓存，下次再问一次。
+      if (value === undefined || value === null) infoCache.delete(key)
+      return value
+    } catch (error) {
+      infoCache.delete(key)
+      logger?.debug?.(`dsh-ocr-light: 判定模型信息解析失败：${error?.message ?? error}`)
+      return undefined
+    }
+  }
+  return async function judgeRoute({ selection, block, measured, signal, sessionId } = {}) {
+    const provider = selection?.provider
+    const model = selection?.model
+    if (typeof provider !== 'string' || provider === '' || typeof model !== 'string' || model === '') {
+      throw new Error('判定模型未选择')
+    }
+    const llm = getLlm?.()
+    if (!llm || typeof llm.stream !== 'function') throw new Error('llm.stream 不可用')
+    const maxTokens = Math.max(64, Math.min(4096, Number(settings.autoOcrJudgeMaxTokens) || 800))
+    const timeoutMs = Math.max(1000, Math.min(600000, Number(settings.autoOcrJudgeTimeoutMs) || 45000))
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const callSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+    const startedAt = Date.now()
+    let deltas = ''
+    const blocks = []
+    try {
+      // 模型信息解析也算进同一次判定的超时预算，避免适配器查询拖过 timeout。
+      const info = await modelInfo(provider, model, callSignal)
+      callSignal.throwIfAborted()
+      const effort = chooseJudgeEffort(info, settings.autoOcrJudgeEffort)
+      for await (const chunk of llm.stream({
+        provider,
+        model,
+        system: JUDGE_SYSTEM_PROMPT,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'image', attachment: block.attachment },
+            { type: 'text', text: buildJudgePrompt(measured) },
+          ],
+        }],
+        maxTokens,
+        ...effort === undefined ? {} : { reasoningEffort: effort },
+        ...sessionId === undefined ? {} : { sessionId },
+        signal: callSignal,
+      })) {
+        callSignal.throwIfAborted()
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+          deltas += chunk.text
+        } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+          blocks.push(chunk.block.text)
+        } else if (chunk?.type === 'finish') {
+          const kind = chunk.reason?.kind
+          if (kind === 'error') throw new Error(chunk.reason?.failure?.message ?? '判定调用失败')
+          if (kind === 'aborted') {
+            const failure = chunk.reason?.failure
+            const error = new Error(failure?.message ?? '判定调用被中断')
+            error.name = 'AbortError'
+            throw error
+          }
+        }
+      }
+      const raw = (deltas.trim() === '' ? blocks.join('') : deltas).trim()
+      const route = parseRouteDecision(raw)
+      if (!route) {
+        const sample = raw === '' ? '（空回复）' : raw.replace(/\s+/gu, ' ').slice(0, 200)
+        throw new Error(`判定模型没有返回可解析的 route：${sample}`)
+      }
+      return {
+        ...route,
+        judgeProvider: provider,
+        judgeModel: model,
+        judgeEffort: effort,
+        judgeElapsedMs: Date.now() - startedAt,
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (timeoutSignal.aborted) throw new Error(`判定超时（${timeoutMs}ms）`)
+      throw error
+    }
+  }
 }
 
 // 记录「哪个模型自己能看图」。提交图片时的准入检查一定会为当前模型调用一次
@@ -503,11 +690,20 @@ const LOW_CONFIDENCE = 0.85
 // 表格的题页 0.61~0.67，中间留 0.45 当分界，两侧都有 0.14 以上余量。
 const FIGURE_HOLE_RATIO = 0.45
 
-function formatAutoOcrText(index, text, { lowConfidence = false } = {}) {
+// 判定失败时按启发式兜底，兜底结果也缓存，避免历史图片每一轮都重试判定；
+// 但只留 5 分钟，判定服务恢复后同一张图再次出现还能重试。
+const FALLBACK_VERDICT_TTL_MS = 5 * 60 * 1000
+
+function formatAutoOcrText(index, text, { lowConfidence = false, withImage = false } = {}) {
   const body = String(text ?? '').trim()
   const hint = lowConfidence ? '；平均识别置信度偏低，数字/公式可能有误' : ''
-  if (body === '') return `[图片 ${index}：本地 OCR 未识别到文字${hint}]`
-  return `[图片 ${index} 的 OCR 文字（本地 PP-OCRv6，未发送原图${hint}）]\n${body}\n[/图片 ${index}]`
+  if (body === '') {
+    return `[图片 ${index}：本地 OCR 未识别到文字${hint}${withImage ? '；同条消息附原图' : ''}]`
+  }
+  const source = withImage
+    ? '本地 PP-OCRv6；同条消息附原图，版面/图形以原图为准'
+    : '本地 PP-OCRv6，未发送原图'
+  return `[图片 ${index} 的 OCR 文字（${source}${hint}）]\n${body}\n[/图片 ${index}]`
 }
 
 // 记录 auto 模式最近几次判定，ocr_status 打出来，方便判断阈值该往哪边调。
@@ -524,14 +720,34 @@ export function createDecisionLog(limit = 8) {
   }
 }
 
-export function createAutoOcrRuntime({ worker, attachments, settings, logger, decisions = null }) {
+export function createAutoOcrRuntime({ worker, attachments, settings, logger, decisions = null, judge = null }) {
   const cache = new Map()
   const cacheLimit = 200
+  const verdicts = new Map()
+  const verdictLimit = 200
 
   function remember(key, value) {
     if (cache.has(key)) cache.delete(key)
     cache.set(key, value)
     while (cache.size > cacheLimit) cache.delete(cache.keys().next().value)
+  }
+
+  function rememberVerdict(key, value, ttlMs = 0) {
+    if (verdicts.has(key)) verdicts.delete(key)
+    verdicts.set(key, ttlMs > 0 ? { ...value, expiresAt: Date.now() + ttlMs } : value)
+    while (verdicts.size > verdictLimit) verdicts.delete(verdicts.keys().next().value)
+  }
+
+  function recallVerdict(key) {
+    if (!verdicts.has(key)) return undefined
+    const value = verdicts.get(key)
+    if (Number.isFinite(value?.expiresAt) && Date.now() >= value.expiresAt) {
+      verdicts.delete(key)
+      return undefined
+    }
+    verdicts.delete(key)
+    verdicts.set(key, value)
+    return value
   }
 
   // 返回 { text, lineCount }：auto 模式要先看文字量，再决定要不要替换。
@@ -577,12 +793,15 @@ export function createAutoOcrRuntime({ worker, attachments, settings, logger, de
   /**
    * @param policy.visionModel 本次请求的模型自己看得见图（false 时一律换成文字）
    * @param policy.denseOnly   只在文字很密时才换（auto 模式 + 模型能看图）
+   * @param policy.judge       模型判定用的 selection（decide 模式 + 模型能看图）
    */
   async function rewriteMessages(messages, signal, policy = {}) {
     const visionModel = policy.visionModel === true
     const denseOnly = visionModel && policy.denseOnly === true
-    // 模型自己看得见图、又不要求判密度：一张图都不用识别，原样交回去。
-    if (visionModel && !denseOnly) return messages
+    const judgeSelection = visionModel && policy.judge && typeof judge === 'function' ? policy.judge : null
+    const judgeMode = judgeSelection !== null
+    // 模型自己看得见图、又不要求判密度或叫模型判：一张图都不用识别，原样交回去。
+    if (visionModel && !denseOnly && !judgeMode) return messages
     const maxImages = Math.max(1, Math.min(32, Number(settings.autoOcrMaxImages) || 8))
     const maxChars = Math.max(1000, Math.min(MAX_CHARS_CAP, Number(settings.autoOcrMaxChars) || 12000))
     const thresholds = {
@@ -622,8 +841,8 @@ export function createAutoOcrRuntime({ worker, attachments, settings, logger, de
         } catch (error) {
           if (error?.name === 'AbortError') throw error
           const reason = explainOcrError(error)
-          // auto 模式下识别失败只是「判断不了密不密」，那就把原图交给模型。
-          if (denseOnly) {
+          // auto / decide 模式下识别失败只是「判断不了」，那就把原图交给模型。
+          if (denseOnly || judgeMode) {
             logger?.debug?.(`dsh-ocr-light: 图片 ${index} 预识别失败，按原图发送：${reason}`)
             nextContent.push(block)
             continue
@@ -633,14 +852,81 @@ export function createAutoOcrRuntime({ worker, attachments, settings, logger, de
           continue
         }
         const denseText = isDenseDocument(measured.text, measured.lineCount, thresholds)
+        const stats = measureDocument(measured.text, measured.lineCount)
+        const useHeuristics = denseOnly || judgeMode
         // 代码截图即使字很多也留原图：被拆坏的代码比一张图更难读。
-        const skipForCode = denseOnly && settings.autoOcrDetectCode !== false && looksLikeCode(measured.text)
+        const skipForCode = useHeuristics && settings.autoOcrDetectCode !== false && looksLikeCode(measured.text)
         // 整页题目里带着几何图/图表/表格：文字包围盒内部有大片空白，OCR 只会留下题干、
         // 把图丢掉，这种情况也留原图。
         const figureHole = Number.isFinite(measured.holeRatio) && measured.holeRatio >= FIGURE_HOLE_RATIO
-        const skipForFigure = denseOnly && settings.autoOcrDetectFigures !== false && figureHole
+        const skipForFigure = useHeuristics && settings.autoOcrDetectFigures !== false && figureHole
+        const limited = truncate(measured.text, maxChars)
+        const lowConfidence = Number.isFinite(measured.meanConfidence) && measured.meanConfidence < LOW_CONFIDENCE
+
+        if (judgeMode) {
+          const fallbackRoute = denseText && !skipForCode && !skipForFigure ? 'ocr' : 'vision'
+          const fallbackReason = skipForCode ? '代码截图' : skipForFigure ? '页面含图形/表格' : denseText ? '判定失败，按密文字兜底' : '判定失败，按启发式兜底'
+          const cacheKey = `${attachmentCacheKey(block.attachment)}\u0000${judgeSelection.provider}\u0000${judgeSelection.model}`
+          let verdict = recallVerdict(cacheKey)
+          let source = 'cache'
+          if (!verdict) {
+            try {
+              const judged = await judge({ selection: judgeSelection, block, measured, signal, sessionId: policy.sessionId })
+              if (!JUDGE_ROUTES.includes(judged?.route)) throw new Error('判定模型返回的 route 无效')
+              verdict = {
+                route: judged.route,
+                reason: judged.reason ?? '',
+                judgeProvider: judged.judgeProvider ?? judgeSelection.provider,
+                judgeModel: judged.judgeModel ?? judgeSelection.model,
+                judgeEffort: judged.judgeEffort,
+                judgeElapsedMs: judged.judgeElapsedMs,
+              }
+              rememberVerdict(cacheKey, verdict)
+              source = 'judge'
+            } catch (error) {
+              if (signal?.aborted) throw error
+              const reason = error?.message ?? String(error)
+              logger?.warn?.(`dsh-ocr-light: 图片 ${index} 判定失败，按启发式兜底：${reason}`)
+              verdict = {
+                route: fallbackRoute,
+                reason: fallbackReason,
+                judgeProvider: judgeSelection.provider,
+                judgeModel: judgeSelection.model,
+                judgeError: reason,
+              }
+              rememberVerdict(cacheKey, verdict, FALLBACK_VERDICT_TTL_MS)
+              source = 'fallback'
+            }
+          }
+          decisions?.push({
+            index,
+            characters: stats.characters,
+            lines: stats.lines,
+            confidence: measured.meanConfidence,
+            coverage: measured.coverage,
+            holeRatio: measured.holeRatio,
+            elapsedMs: measured.elapsedMs,
+            route: verdict.route,
+            routeSource: source,
+            reason: verdict.reason,
+            judge: `${verdict.judgeProvider}/${verdict.judgeModel}`,
+            judgeElapsedMs: source === 'judge' ? verdict.judgeElapsedMs : undefined,
+            judgeError: source === 'fallback' ? verdict.judgeError : undefined,
+          })
+          if (verdict.route === 'vision') {
+            nextContent.push(block)
+            continue
+          }
+          if (verdict.route === 'both') {
+            nextContent.push({ type: 'text', text: formatAutoOcrText(index, limited.text, { lowConfidence, withImage: true }) })
+            nextContent.push(block)
+            continue
+          }
+          nextContent.push({ type: 'text', text: formatAutoOcrText(index, limited.text, { lowConfidence }) })
+          continue
+        }
+
         if (denseOnly) {
-          const stats = measureDocument(measured.text, measured.lineCount)
           decisions?.push({
             index,
             characters: stats.characters,
@@ -658,8 +944,6 @@ export function createAutoOcrRuntime({ worker, attachments, settings, logger, de
           nextContent.push(block)
           continue
         }
-        const limited = truncate(measured.text, maxChars)
-        const lowConfidence = Number.isFinite(measured.meanConfidence) && measured.meanConfidence < LOW_CONFIDENCE
         nextContent.push({ type: 'text', text: formatAutoOcrText(index, limited.text, { lowConfidence }) })
       }
       // 整条消息的图都原样留着：交回原对象，上层就不会以为发生了改写。
@@ -687,10 +971,12 @@ function installAutoOcr(ctx, settings, worker, logger, modalities, decisions) {
   // 判定「这个模型自己能不能看图」必须用没被下面改写的原函数问，否则问到的永远是
   // 补过 image 的结果。
   let resolveModelInfo
+  let llmService = null
 
   // 1) 准入桥：让声明为纯文本的模型也能收到图片消息（之后会被下面的钩子换成文字）。
   ctx.inject(['llm'], (llmCtx) => {
     const llm = llmCtx.llm ?? llmCtx.get?.('llm')
+    llmService = llm ?? null
     if (!llm || typeof llm.resolveModelInfo !== 'function') {
       logger?.warn?.('dsh-ocr-light: llm.resolveModelInfo 不可用，自动 OCR 可能无法收到纯文本模型的图片')
       return
@@ -738,22 +1024,37 @@ function installAutoOcr(ctx, settings, worker, logger, modalities, decisions) {
       return modalities.nativeImage(selection) === true
     }
 
-    const runtime = createAutoOcrRuntime({ worker, attachments, settings, logger, decisions })
+    const judge = createLlmJudge({
+      getLlm: () => llmService,
+      getModelInfo: (provider, model, signal) => typeof resolveModelInfo === 'function'
+        ? resolveModelInfo(provider, model, signal)
+        : Promise.resolve(undefined),
+      settings,
+      logger,
+    })
+    const runtime = createAutoOcrRuntime({ worker, attachments, settings, logger, decisions, judge })
     attachmentCtx.on('agent/pre-step', async (payload, next) => {
       const decision = await next()
       if (!decision || decision.kind !== 'enter') return decision
       const messages = decision.messages
       if (!Array.isArray(messages)) return decision
       const signal = payload?.signal
-      // 只有 smart / auto 才需要问模型：always 一律换文字，off 根本没装这个钩子。
+      // 只有 smart / auto / decide 才需要问模型：always 一律换文字，off 根本没装这个钩子。
       const visionModel = mode === 'always'
         ? false
         : await modelSeesImages(payload?.modelSelection, signal)
       if (mode === 'smart' && visionModel) return decision
       signal?.throwIfAborted()
+      const selection = payload?.modelSelection
+      const judgeSelection = mode === 'decide' && visionModel
+        && typeof selection?.provider === 'string' && typeof selection?.model === 'string'
+        ? selection
+        : null
       const rewritten = await runtime.rewriteMessages(messages, signal, {
         visionModel,
         denseOnly: mode === 'auto',
+        judge: judgeSelection,
+        sessionId: payload?.agent?.id,
       })
       if (rewritten === messages) return decision
       return { ...decision, messages: rewritten }
@@ -778,6 +1079,9 @@ export function apply(ctx, config = {}) {
     autoOcrDenseLines: 10,
     autoOcrDetectCode: true,
     autoOcrDetectFigures: true,
+    autoOcrJudgeMaxTokens: 800,
+    autoOcrJudgeEffort: '',
+    autoOcrJudgeTimeoutMs: 45000,
     warmup: false,
     ...config,
   }
@@ -960,6 +1264,7 @@ export function apply(ctx, config = {}) {
         if (mode === 'off') return '关闭（原图按原样发给模型）'
         if (mode === 'always') return `开启（所有图都换文字；${limits}）`
         if (mode === 'smart') return `按模型（能看图的模型原图直发，纯文本模型才换文字；${limits}）`
+        if (mode === 'decide') return `模型判定（能看图的模型逐图问当前会话模型：原图 / OCR 文字 / 两者都给；判定失败回落 auto 规则；纯文本模型一律换文字；${limits}）`
         const exceptions = [
           settings.autoOcrDetectCode === false ? null : '代码截图',
           settings.autoOcrDetectFigures === false ? null : '带图形的页',
@@ -970,6 +1275,23 @@ export function apply(ctx, config = {}) {
         const confidence = Number.isFinite(entry.confidence) ? `　置信 ${entry.confidence.toFixed(2)}` : ''
         const hole = Number.isFinite(entry.holeRatio) ? `　空白 ${Math.round(entry.holeRatio * 100)}%` : ''
         const took = Number.isFinite(entry.elapsedMs) ? `　${(entry.elapsedMs / 1000).toFixed(1)}s` : ''
+        if (typeof entry.route === 'string') {
+          const target = entry.route === 'ocr'
+            ? '换文字'
+            : entry.route === 'vision' ? '原图' : '原图 + OCR 文字'
+          const source = entry.routeSource === 'cache'
+            ? '缓存'
+            : entry.routeSource === 'fallback' ? '兜底' : '模型判定'
+          const reason = entry.reason ? `，${entry.reason}` : ''
+          const judge = typeof entry.judge === 'string' && entry.judge !== 'undefined/undefined'
+            ? `；${entry.judge}`
+            : ''
+          const judgeMs = Number.isFinite(entry.judgeElapsedMs)
+            ? ` ${(entry.judgeElapsedMs / 1000).toFixed(1)}s`
+            : ''
+          const failure = entry.judgeError ? `；失败：${String(entry.judgeError).slice(0, 160)}` : ''
+          return `图片 ${entry.index}：${entry.characters} 字 / ${entry.lines} 行${confidence}${hole}${took} → ${target}（${source}${reason}${failure}${judge}${judgeMs}）`
+        }
         const verdict = entry.dense ? '换文字' : `原图（${entry.reason ?? '文字不够密'}）`
         return `图片 ${entry.index}：${entry.characters} 字 / ${entry.lines} 行${confidence}${hole}${took} → ${verdict}`
       })
@@ -980,8 +1302,9 @@ export function apply(ctx, config = {}) {
         `Node：${node}`,
         `provider：${settings.provider}　PDF DPI：${settings.dpi}　超时：${settings.timeoutMs}ms`,
         `粘贴图自动 OCR：${describeMode()}`,
+        ...mode === 'decide' ? [`判定：当前会话模型；effort=${settings.autoOcrJudgeEffort || '自动最低档'}　maxTokens=${settings.autoOcrJudgeMaxTokens}　超时=${settings.autoOcrJudgeTimeoutMs}ms；失败回落 auto 规则`] : [],
         ...mode === 'always' ? [] : [`已知模型能力：${seen.length === 0 ? '还没有记录（发一次图或用一次模型后会写入）' : seen.join('；')}`],
-        ...mode !== 'auto' ? [] : [`最近判定：${recent.length === 0 ? '还没有（发一张图后会写入）' : recent.join('；')}`],
+        ...mode !== 'auto' && mode !== 'decide' ? [] : [`最近判定：${recent.length === 0 ? '还没有（发一张图后会写入）' : recent.join('；')}`],
         `上限：单次 ${settings.maxChars} 字符 / ${settings.maxPages} 页`,
         `worker 脚本：${WORKER_PATH}`,
       ]

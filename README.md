@@ -12,7 +12,7 @@
 | `ocr_pdf` | PDF 逐页转文字，支持 `pages: "1-3,5"`、`dpi` |
 | `ocr_status` | 查看插件/引擎版本、worker 状态、实际使用的 Node、最近几次判定 |
 
-## 粘贴图自动 OCR（默认 always，可选 auto / smart / off）
+## 粘贴图自动 OCR（默认 always，可选 auto / smart / decide / off）
 
 聊天里粘贴/拖入的图片，在**发给模型之前**按 `autoOcr` 的模式处理。历史消息重新投影时按附件 ID 命中缓存，不会重复识别。
 
@@ -21,6 +21,7 @@
 | `always`（默认） | 所有图片都换成 OCR 文字 | 纯文本模型，想省图片 token |
 | `auto` | 模型能看图时**再看图片内容**：一整页题目/合同/扫描件才换文字，普通截图原图直发；模型不能看图时一律换文字 | 平时一边问题目一边问「这张图是什么」 |
 | `smart` | 模型能看图就**原图直发**，纯文本模型才换文字 | 模型总是视觉模型，图片基本是给你看画面 |
+| `decide` | 模型能看图时，先做本地 OCR 拿统计，再由**当前会话模型**逐图判断：`vision` 送原图、`ocr` 换 OCR 文字、`both` 原图 + OCR 文字一起送；判定失败回落 `auto` 启发式；纯文本模型不判定、一律换文字 | 希望模型自己决定原图 / OCR / 两者，且当前模型支持看图 |
 | `off` | 完全不碰，原图按原样交给模型 | 模型总是支持看图，且你要自己决定 |
 
 `auto` 的「文字很密」判定：去掉空白后 ≥ `autoOcrDenseChars`（默认 300）**且**行数 ≥ `autoOcrDenseLines`（默认 10）。两条同时满足才算——一张长条聊天截图行数很多但字数少，不会被换成文字。判定用的是本地预识别（0.2–2.7 秒/张，同一附件只算一次），识别失败就按原图发送，不会往对话里写一行「OCR 失败」。
@@ -29,6 +30,26 @@
 
 **带图形的整页题也例外**：几何题、化学图表、表格在 OCR 文字里会整块消失，只剩题干。worker 会把每一行文字框铺到 32×32 网格上，统计「文字包围盒内部没有任何文字覆盖的格子」占比——纯文字题页实测 0.28～0.34，带图/表题页 0.61～0.72，中间取 0.45 当分界（两侧各留 0.11 以上余量），超过就留原图。不想要这个例外就设 `autoOcrDetectFigures: false`。
 
+### decide：让当前会话模型逐图选送法
+
+`decide` 不靠阈值猜，而是把原图和本地 OCR 统计一起交给当前会话模型，让它自己选这张图怎么送：
+
+| 判定 | 送给模型的输入 |
+|---|---|
+| `vision` | 原图直发，不做文字替换 |
+| `ocr` | 只送 OCR 文字（原图被替换掉） |
+| `both` | 先送 OCR 文字（注明「同条消息附原图，版面/图形以原图为准」），再送原图 |
+
+流程与边界：
+
+- 先做本地 OCR 拿统计（去空白字符数、行数、平均置信度、文字框覆盖率、空白占比、代码特征，外加最多 1200 字的 OCR 文本片段），再调用当前会话模型逐图判定。**判定只看原图和 OCR 统计，不看用户本次问题**——缓存命中时同一张图换问题不会重问，换了模型才会重新判。
+- 判定调用是一个很短的 JSON 请求：系统提示只允许输出 `{"route":"ocr|vision|both","reason":"..."}`，模型把 JSON 包在 Markdown 代码块里、或前后多一句说明也能解析。
+- 只有**当前模型自己看得见图**（适配器声明了 `image`）才判定；纯文本模型不判定、一律换文字（模型未声明 `image` 按纯文本处理）。判定会多一次真实的模型调用，按当前模型计费；本地 OCR 本身仍然离线、免费。
+- 判定请求是独立的短调用，会带上当前会话 ID（只用于接口路由；OpenCode Go 这类按 `x-opencode-session` 路由的接口缺了它会直接 400）。会话历史、用户本次问题、工具调用都不在判定请求里。
+- 判定失败、超时（`autoOcrJudgeTimeoutMs`）、返回内容无法解析时，回落 `auto` 的规则式判定：密文字页换文字，代码截图 / 带图形页留原图；失败或超时不会导致消息发不出去。注意判定发生在发消息之前，主消息会等待判定完成，单张最多约 `autoOcrJudgeTimeoutMs`，多张图串行叠加——嫌慢就把超时调小，或改用 `auto` / `smart` 省掉判定调用。本地预识别失败也按原图发送。
+- 判定结果按「附件 + provider + model」缓存（最多 200 条）：成功结果在当前插件生命周期内复用；判定失败/超时后的兜底结果也缓存 5 分钟，避免历史图片每一轮都重新判定，5 分钟后同一张图再次出现会重试。换成别的模型会重新判一次。
+- 和 `auto` 的区别：`auto` 是固定阈值（字符数、行数、代码/图形例外）的规则判定，零额外模型调用；`decide` 由模型逐图判断，每张新图多一次短调用，换来更贴合内容的送法选择。
+
 ### 阈值怎么调（`ocr_status` 里看）
 
 `ocr_status` 在 `auto` 模式下多一行「最近判定」，例如：
@@ -36,6 +57,15 @@
 ```
 最近判定：图片 1：623 字 / 27 行　置信 0.96　空白 34%　1.3s → 换文字；图片 2：302 字 / 32 行　置信 0.94　空白 67%　1.0s → 原图（页面含图形/表格）
 ```
+
+`decide` 模式下 `ocr_status` 还会多两行——判定配置和最近判定（括号里是 route 目标、来源、reason、失败原因、judge 与耗时）：
+
+```
+判定：当前会话模型；effort=自动最低档　maxTokens=800　超时=45000ms；失败回落 auto 规则
+最近判定：图片 1：623 字 / 27 行　置信 0.96　空白 34%　1.3s → 原图 + OCR 文字（模型判定，整页带图题；free/vision 1.8s）
+```
+
+来源是「模型判定 / 缓存 / 兜底」：显示「兜底」并带「失败：…」说明判定调用失败、超时或没解析出 route（例如 OpenCode Go 缺 `x-opencode-session` 的报错），可按需调大 `autoOcrJudgeTimeoutMs` / `autoOcrJudgeMaxTokens`，或用 `autoOcrJudgeEffort` 指定模型支持的档位；只是 route 不合意，就把 `autoOcr` 切回 `auto`（按阈值规则）或 `smart`（能看图就原图直发）。
 
 数字来自引擎的真实版面统计：字符数（去空白）、行数、平均识别置信度、`holeRatio`（空白占比），另外 worker 还会给出 `coverage`（所有文字行外框面积 / 全图面积）和原图宽高。判定错了两边都能改：
 
@@ -63,19 +93,22 @@
 
 平均置信度低于 0.85 时，注入的文字块会多一句「平均识别置信度偏低，数字/公式可能有误」，让模型对这些数字更谨慎（模糊照片、手写常见）。
 
-- `smart` / `auto` 判定的是**当前这次请求所选模型**（`agent/pre-step` 的 `modelSelection`）。能看图的结论来自准入检查时对 `llm.resolveModelInfo` 的真实解析，按 `provider/model` 缓存；只有没记录过的模型才补一次解析，解析失败按纯文本处理（宁可多转一次文字，也不要让端点报错）。
+- `smart` / `auto` / `decide` 判定的是**当前这次请求所选模型**（`agent/pre-step` 的 `modelSelection`）。能看图的结论来自准入检查时对 `llm.resolveModelInfo` 的真实解析，按 `provider/model` 缓存；只有没记录过的模型才补一次解析，解析失败按纯文本处理（宁可多转一次文字，也不要让端点报错）。
 - 纯文本模型也能收图：除 `off` 外，插件会给 `llm.resolveModelInfo` 声明的 `inputModalities` 补上 `image` 放行准入，再把图片块改写掉，模型实际收到的仍然是文字。
-- 代价：换成文字后模型看不到版面、公式与图表这类**视觉信息**。要它看图就选 `auto`（只转真正的整页文档）或 `smart`。
+- 代价：换成文字后模型看不到版面、公式与图表这类**视觉信息**。要它看图就选 `auto`（只转真正的整页文档）、`smart`，或 `decide`（让模型逐图自己挑）。
 - 单条消息最多自动识别 `autoOcrMaxImages` 张，每张最多 `autoOcrMaxChars` 字符，超出的图替换成占位文字；模型能看图时超出的图照原样发送。
 
 ```yaml
 - id: ocr-light
   config:
-    autoOcr: auto          # always | auto | smart | off
+    autoOcr: auto          # always | auto | smart | decide | off
     autoOcrDenseChars: 300 # auto 模式：判「文字很密」的字符数
     autoOcrDenseLines: 10  # auto 模式：判「文字很密」的行数
     autoOcrDetectCode: true    # auto 模式：代码截图留原图
     autoOcrDetectFigures: true # auto 模式：带图形/表格的页留原图
+    autoOcrJudgeMaxTokens: 800  # decide 模式：判定调用最多生成多少 token（含思考）
+    autoOcrJudgeEffort: ""      # decide 模式：留空 = 按模型声明的档位自动选最低档
+    autoOcrJudgeTimeoutMs: 45000 # decide 模式：单图判定超时（毫秒），超时回落 auto 规则
     autoOcrMaxImages: 8
     autoOcrMaxChars: 12000
 ```
@@ -153,11 +186,14 @@ pnpm install --dir "D:\迁移自C盘\第四批\dsh\profiles\desktop"
     timeoutMs: 120000
     idleTimeoutMs: 600000
     nodeBin: ""         # 留空自动找 DSH 自带 node.exe
-    autoOcr: auto       # always | auto | smart | off（粘贴图是否自动换成文字）
+    autoOcr: auto       # always | auto | smart | decide | off（粘贴图是否自动换成文字）
     autoOcrDenseChars: 300  # auto 模式：判「文字很密」的字符数
     autoOcrDenseLines: 10   # auto 模式：判「文字很密」的行数
     autoOcrDetectCode: true    # auto 模式：代码截图留原图
     autoOcrDetectFigures: true # auto 模式：带图形/表格的页留原图
+    autoOcrJudgeMaxTokens: 800  # decide 模式：判定调用最多生成多少 token（含思考）
+    autoOcrJudgeEffort: ""      # decide 模式：留空 = 按模型声明的档位自动选最低档
+    autoOcrJudgeTimeoutMs: 45000 # decide 模式：单图判定超时（毫秒），超时回落 auto 规则
     warmup: false       # 插件加载时先拉起 worker（第一张图不用等模型加载）
     autoOcrMaxImages: 8
     autoOcrMaxChars: 12000
@@ -171,6 +207,7 @@ pnpm install --dir "D:\迁移自C盘\第四批\dsh\profiles\desktop"
 - **`smart` 下图片还是被转成了文字**：调 `ocr_status` 看「已知模型能力」那一行——它列出每个路由实际声明的能力；显示「纯文本」就是这个模型的适配器没声明 `image`，换一个视觉模型即可。
 - **`auto` 下题目图没被转文字**：说明识别出的字太少（图太糊、字号太小，或不是整页文档），调小 `autoOcrDenseChars` / `autoOcrDenseLines`；反过来，普通截图被误转了就调大。
 - **`auto` 下普通截图被转成了文字**：同上，把两个阈值调大（比如 600 / 16）。
+- **`decide` 下判定不对 / 总是「兜底」**：调 `ocr_status` 看「判定」与「最近判定」两行——来源为兜底说明判定调用失败、超时或没解析出 route，调大 `autoOcrJudgeTimeoutMs` / `autoOcrJudgeMaxTokens` 或用 `autoOcrJudgeEffort` 指定档位；只是路线选得不合意，把 `autoOcr` 切回 `auto` 或 `smart`。
 - **OCR 超时**：页数多时用 `pages` 分段，或调大 `timeoutMs`。
 - **WebGPU 报错**：`provider: cpu`。
 - **BMP / TIFF / WebP / GIF 识别不了**：引擎只解 PNG/JPEG，工具会直接告诉你去另存为 PNG（不会抛引擎原文）。
