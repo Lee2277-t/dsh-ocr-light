@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-label="dsh-ocr-light offline OCR workflow and benchmark">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="360" rx="18" fill="url(#bg)"/>
+  <rect x="28" y="24" width="904" height="46" rx="10" fill="#1e293b" stroke="#334155"/>
+  <circle cx="52" cy="47" r="6" fill="#f87171"/>
+  <circle cx="72" cy="47" r="6" fill="#fbbf24"/>
+  <circle cx="92" cy="47" r="6" fill="#34d399"/>
+  <text x="118" y="52" fill="#e2e8f0" font-family="ui-monospace,Consolas,monospace" font-size="15" font-weight="600">dsh-ocr-light · Offline PP-OCRv6 for DeepSeek Harness</text>
+  <rect x="748" y="34" width="168" height="26" rx="13" fill="#0f766e"/>
+  <text x="832" y="52" text-anchor="middle" fill="#ccfbf1" font-family="system-ui,sans-serif" font-size="12" font-weight="700">0 API Cost · No Network</text>
+
+  <!-- Left card: Input -->
+  <rect x="34" y="96" width="268" height="224" rx="12" fill="#0b1120" stroke="#334155"/>
+  <text x="54" y="126" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="12" font-weight="700">INPUT · PASTE / PDF</text>
+  <rect x="54" y="142" width="228" height="106" rx="8" fill="#1e293b" stroke="#475569" stroke-dasharray="4 3"/>
+  <text x="72" y="168" fill="#cbd5e1" font-family="ui-monospace,Consolas,monospace" font-size="12">Statement_2026.png (1280x800)</text>
+  <text x="72" y="192" fill="#f8fafc" font-family="ui-monospace,Consolas,monospace" font-size="13">Amount A:  21,966.53</text>
+  <text x="72" y="212" fill="#f8fafc" font-family="ui-monospace,Consolas,monospace" font-size="13">Amount B:  15,366.00</text>
+  <text x="72" y="232" fill="#94a3b8" font-family="ui-monospace,Consolas,monospace" font-size="12">26 lines · scanned table</text>
+  <text x="54" y="278" fill="#38bdf8" font-family="ui-monospace,Consolas,monospace" font-size="12">ocr_image / ocr_pdf / ocr_status</text>
+  <text x="54" y="300" fill="#64748b" font-family="system-ui,sans-serif" font-size="12">Isolated Node worker (auto-exit 10m)</text>
+
+  <!-- Arrow 1 -->
+  <path d="M312 208 H344" stroke="url(#accent)" stroke-width="3" stroke-linecap="round"/>
+  <polygon points="344,200 358,208 344,216" fill="#34d399"/>
+
+  <!-- Middle card: Smart Router -->
+  <rect x="366" y="96" width="228" height="224" rx="12" fill="#0b1120" stroke="#334155"/>
+  <text x="386" y="126" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="12" font-weight="700">AUTO OCR ROUTER</text>
+  <rect x="386" y="144" width="188" height="36" rx="8" fill="#0c4a6e"/>
+  <text x="480" y="167" text-anchor="middle" fill="#e0f2fe" font-family="ui-monospace,Consolas,monospace" font-size="12">Dense doc  →  OCR text</text>
+  <rect x="386" y="190" width="188" height="36" rx="8" fill="#312e81"/>
+  <text x="480" y="213" text-anchor="middle" fill="#e0e7ff" font-family="ui-monospace,Consolas,monospace" font-size="12">Code shot  →  Vision</text>
+  <rect x="386" y="236" width="188" height="36" rx="8" fill="#3b0764"/>
+  <text x="480" y="259" text-anchor="middle" fill="#f3e8ff" font-family="ui-monospace,Consolas,monospace" font-size="12">Figure/Tbl →  Vision</text>
+  <text x="386" y="300" fill="#64748b" font-family="system-ui,sans-serif" font-size="11">Modes: always | auto | smart | decide | off</text>
+
+  <!-- Arrow 2 -->
+  <path d="M604 208 H636" stroke="url(#accent)" stroke-width="3" stroke-linecap="round"/>
+  <polygon points="636,200 650,208 636,216" fill="#34d399"/>
+
+  <!-- Right card: Output & Benchmark -->
+  <rect x="658" y="96" width="268" height="224" rx="12" fill="#0b1120" stroke="#34d399" stroke-opacity="0.6"/>
+  <text x="678" y="126" fill="#34d399" font-family="system-ui,sans-serif" font-size="12" font-weight="700">RESULT · BENCHMARK (CPU)</text>
+  <rect x="678" y="142" width="228" height="106" rx="8" fill="#052e16"/>
+  <text x="694" y="168" fill="#86efac" font-family="ui-monospace,Consolas,monospace" font-size="12">✓ 0.67s warm  |  2.2s cold</text>
+  <text x="694" y="190" fill="#bbf7d0" font-family="ui-monospace,Consolas,monospace" font-size="12">✓ 2-page PDF: 1.8s (vs 5.4s CLI)</text>
+  <text x="694" y="212" fill="#dcfce7" font-family="ui-monospace,Consolas,monospace" font-size="12">✓ 21,966.53 / 15,366.00 exact</text>
+  <text x="694" y="234" fill="#86efac" font-family="ui-monospace,Consolas,monospace" font-size="12">✓ 10/10 routing samples matched</text>
+  <text x="678" y="278" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="12">i5-13500H CPU · no GPU required</text>
+  <text x="678" y="300" fill="#64748b" font-family="system-ui,sans-serif" font-size="11">Powered by light-ocr (PP-OCRv6 Small)</text>
+</svg>

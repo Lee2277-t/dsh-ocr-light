@@ -1,6 +1,10 @@
 # dsh-ocr-light
 
+[English](README.en.md) · **中文**
+
 给 DeepSeek Harness 的**本地离线 OCR**：截图、照片、扫描 PDF 直接转文字，**不花额度、不联网、不走视觉模型**。
+
+![dsh-ocr-light 工作流与实测性能](assets/demo.svg)
 
 引擎是 [light-ocr](https://github.com/arcships/light-ocr)（667★，Apache-2.0）：PP-OCRv6 Small + ONNX Runtime，自带模型与 PDF 渲染，npm 一次装好、无需再下载。
 
