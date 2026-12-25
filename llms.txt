@@ -1,0 +1,21 @@
+# dsh-ocr-light
+
+> Local offline OCR plugin for DeepSeek Harness (DSH) powered by `light-ocr` (PP-OCRv6 Small + ONNX Runtime). Converts screenshots, photos, and scanned PDFs to text without API quota or network calls.
+
+## Tools
+
+- `ocr_image`: Extracts text from PNG / JPEG images.
+- `ocr_pdf`: Converts PDF pages to text with optional `pages` (e.g. `"1-3,5"`) and `dpi`.
+- `ocr_status`: Reports plugin/engine version, worker status, Node runtime, and recent routing decisions.
+
+## `autoOcr` Modes
+
+- `always` (default): Replace images with OCR text before sending to the model.
+- `auto`: OCR dense text pages while preserving code screenshots and figure-heavy pages.
+- `smart`: Keep original images for vision models; OCR only for text-only models.
+- `decide`: Let the current vision model choose `vision` / `ocr` / `both` per image.
+- `off`: Pass images through unchanged.
+
+## Tests
+
+- `node --test test/*.test.mjs`
