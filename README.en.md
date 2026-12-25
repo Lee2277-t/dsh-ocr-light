@@ -1,6 +1,6 @@
 # dsh-ocr-light
 
-Local **offline OCR** plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness): turn screenshots, photos, and scanned PDFs into text with **zero API cost, zero network calls, and no vision model required**.
+Local **offline OCR** for **all AI harnesses** (via universal stdio MCP server `bin/mcp-server.mjs`) and [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness): turn screenshots, photos, and scanned PDFs into text with **zero API cost, zero network calls, and no vision model required**.
 
 Powered by [light-ocr](https://github.com/arcships/light-ocr) (Apache-2.0, PP-OCRv6 Small + ONNX Runtime). Models and PDF rendering are bundled via npm.
 
@@ -28,7 +28,22 @@ Powered by [light-ocr](https://github.com/arcships/light-ocr) (Apache-2.0, PP-OC
 
 `light-ocr`'s native ONNX Runtime addon crashes Electron directly (observed on Electron 44.7 / Node 24). Running `worker.mjs` under plain `node.exe` isolates native faults, keeps the model warm across calls (~**0.67s** warm vs **2.2s** cold, **1.8s** for a 2-page PDF vs **5.4s** via one-shot CLI), and exits automatically after 10 minutes idle.
 
-## Install
+## Universal MCP Server (Antigravity / Claude Code / Codex / Cursor / OpenCode / DSH)
+
+Spawns `worker.mjs` lazily on the first OCR call so `ocr_status` responds instantly without preloading ONNX:
+
+```json
+{
+  "mcpServers": {
+    "dsh-ocr-light": {
+      "command": "node",
+      "args": ["/path/to/dsh-ocr-light/bin/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+## DSH Plugin Install
 
 ```bash
 dsh plugin --profile desktop add dsh-ocr-light

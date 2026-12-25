@@ -2,7 +2,22 @@
 
 [English](README.en.md) · **中文**
 
-给 DeepSeek Harness 的**本地离线 OCR**：截图、照片、扫描 PDF 直接转文字，**不花额度、不联网、不走视觉模型**。
+给 DeepSeek Harness 及所有支持 MCP 的 AI 宿主提供的**本地离线 OCR**：截图、照片、扫描 PDF 直接转文字，**不花额度、不联网、不走视觉模型**。
+
+### 全宿主 MCP 接入（Antigravity / Claude Code / Codex / Cursor / OpenCode / DSH）
+
+仓库内置零依赖 stdio MCP 服务（`bin/mcp-server.mjs` + `server.json`，按需拉起 `worker.mjs`，`ocr_status` 无需预加载 ONNX）：
+
+```json
+{
+  "mcpServers": {
+    "dsh-ocr-light": {
+      "command": "node",
+      "args": ["/path/to/dsh-ocr-light/bin/mcp-server.mjs"]
+    }
+  }
+}
+```
 
 ![dsh-ocr-light 工作流与实测性能](assets/demo.svg)
 

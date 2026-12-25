@@ -2,6 +2,14 @@
 
 本插件的版本历史。每个已发布版本在这里有一段，安装前可以照着看行为变没变。
 
+## 0.5.0
+
+新增全宿主通用 stdio MCP 服务（`bin/mcp-server.mjs` + `server.json`）：
+
+- **零依赖 MCP 入口**：支持 Antigravity、Claude Code、Codex、Cursor、OpenCode、Windsurf、Cline 与 DSH，同时兼容 NDJSON 与 `Content-Length` 帧格式。
+- **按需拉起 worker**：暴露 `ocr_image` / `ocr_pdf` / `ocr_status`，仅在首次调用识别工具时才启动 `worker.mjs`，无 ONNX 环境也能秒回 `ocr_status`。
+- **保持原有包名与 DSH 插件行为**：仓库与 npm 包名维持 `dsh-ocr-light` 不变。
+
 ## 0.4.0
 
 自动 OCR 多一档「模型判定」：让当前会话模型自己决定每张图送原图、OCR 文字还是两者都给。

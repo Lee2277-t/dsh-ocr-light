@@ -1,0 +1,8 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.lee2277-t/dsh-ocr-light",
+  "description": "Local offline OCR (PP-OCRv6 Small + ONNX Runtime) for PNG/JPEG/PDF via universal stdio MCP & DSH.",
+  "version": "0.5.0",
+  "repository": { "url": "https://github.com/Lee2277-t/dsh-ocr-light", "source": "github" },
+  "packages": [{ "registryType": "npm", "identifier": "@lee2277/dsh-ocr-light", "version": "0.5.0", "transport": { "type": "stdio" } }]
+}

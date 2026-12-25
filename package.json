@@ -1,8 +1,11 @@
 {
   "name": "dsh-ocr-light",
-  "version": "0.4.0",
-  "description": "Local offline OCR for DeepSeek Harness, powered by light-ocr (PP-OCRv6 + ONNX Runtime): ocr_image / ocr_pdf / ocr_status tools, zero API cost, no vision model required. / 本地离线 OCR：截图与 PDF 逐页转文字，不花额度、不走视觉模型。",
+  "version": "0.5.0",
+  "description": "Local offline OCR (universal MCP server + DSH plugin), powered by light-ocr (PP-OCRv6 + ONNX Runtime): ocr_image / ocr_pdf / ocr_status tools, zero API cost, no vision model required. / 本地离线 OCR（通用 MCP + DSH 插件）：截图与 PDF 逐页转文字，不花额度、不走视觉模型。",
   "type": "module",
+  "bin": {
+    "dsh-ocr-light-mcp": "./bin/mcp-server.mjs"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",
@@ -10,6 +13,7 @@
   },
   "files": [
     "index.js",
+    "bin",
     "worker.mjs",
     "cordis.patch.yml",
     "README.md",
