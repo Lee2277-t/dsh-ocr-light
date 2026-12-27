@@ -15,6 +15,7 @@
     "index.js",
     "bin",
     "worker.mjs",
+    "page-ranges.mjs",
     "cordis.patch.yml",
     "README.md",
     "CHANGELOG.md",

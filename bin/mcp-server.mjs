@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parsePageRanges } from '../page-ranges.mjs'
 
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
 const SERVER_INFO = { name: 'dsh-ocr-light', version: '0.5.0' }
@@ -45,22 +46,6 @@ const TOOL_LIST = [
     inputSchema: { type: 'object', properties: {} },
   },
 ]
-
-function parseRanges(spec) {
-  if (!spec || !String(spec).trim()) return []
-  const ranges = []
-  for (const part of String(spec).split(',')) {
-    const trimmed = part.trim()
-    if (!trimmed) continue
-    const m = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(trimmed)
-    if (!m) throw new Error(`Invalid pages spec: ${trimmed}`)
-    const start = Number(m[1])
-    const end = m[2] ? Number(m[2]) : start
-    if (start < 1 || end < start) throw new Error(`Invalid page range: ${trimmed}`)
-    ranges.push({ start, end })
-  }
-  return ranges
-}
 
 let worker = null
 let workerReady = null
@@ -151,7 +136,7 @@ async function handle(msg) {
         const res = await callWorker({ op: 'image', path: String(args.path ?? '') })
         return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: res.text || '' }], isError: false } }
       }
-      const ranges = parseRanges(args.pages)
+      const ranges = parsePageRanges(args.pages)
       const req = { op: 'pdf', path: String(args.path ?? '') }
       if (Number.isInteger(args.dpi)) req.dpi = args.dpi
       if (ranges.length) req.ranges = ranges

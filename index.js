@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import readline from 'node:readline'
 import Schema from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { parsePageRanges } from './page-ranges.mjs'
 
 export const name = 'ocr-light'
 
@@ -351,22 +352,6 @@ function abortError() {
   const error = new Error('OCR 已取消')
   error.name = 'AbortError'
   return error
-}
-
-function parsePageRanges(spec) {
-  if (spec === undefined || spec === null || String(spec).trim() === '') return []
-  const ranges = []
-  for (const part of String(spec).split(',')) {
-    const piece = part.trim()
-    if (piece === '') continue
-    const match = /^(\d+)\s*(?:-\s*(\d+))?$/.exec(piece)
-    if (!match) throw new Error(`页码格式不对：${piece}（示例：1-3,5）`)
-    const start = Number(match[1])
-    const end = match[2] ? Number(match[2]) : start
-    if (start < 1 || end < start) throw new Error(`页码范围不对：${piece}`)
-    ranges.push({ start, end })
-  }
-  return ranges
 }
 
 function resolveInputPath(value) {

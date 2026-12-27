@@ -3,13 +3,14 @@ import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, test } from 'node:test'
+import { parsePageRanges } from '../page-ranges.mjs'
 
 const repoRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
 const mcpScript = path.join(repoRoot, 'bin', 'mcp-server.mjs')
 
 function sendNdjson(messages) {
   const input = messages.map((m) => JSON.stringify(m)).join('\n') + '\n'
-  const res = spawnSync(process.execPath, [mcpScript], { input, encoding: 'utf8' })
+  const res = spawnSync(process.execPath, [mcpScript], { input, encoding: 'utf8', timeout: 10000 })
   assert.equal(res.status, 0, res.stderr)
   return res.stdout.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
 }
@@ -49,6 +50,23 @@ describe('universal stdio MCP server (bin/mcp-server.mjs)', () => {
     assert.equal(status.server.name, 'dsh-ocr-light')
     assert.equal(status.worker.running, false)
     assert.equal(replies[3].error.code, -32602)
+  })
+
+  test('shared page ranges reject unsafe numbers and do not start an OCR worker on invalid input', () => {
+    assert.deepEqual(parsePageRanges('1-3, 5'), [{ start: 1, end: 3 }, { start: 5, end: 5 }])
+    assert.deepEqual(parsePageRanges(''), [])
+    const invalid = [0, ',', '9007199254740992-9007199254740993', '3-1']
+    for (const page of invalid) assert.throws(() => parsePageRanges(page), /Invalid page/)
+    const calls = invalid.map((pages, i) => ({ jsonrpc: '2.0', id: i + 1, method: 'tools/call',
+      params: { name: 'ocr_pdf', arguments: { path: 'synthetic.pdf', pages } } }))
+    calls.push({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'ocr_status', arguments: {} } })
+    const replies = sendNdjson(calls)
+    assert.equal(replies.length, invalid.length + 1)
+    for (const reply of replies.slice(0, -1)) {
+      assert.equal(reply.result.isError, true)
+      assert.match(reply.result.content[0].text, /Invalid page/)
+    }
+    assert.equal(JSON.parse(replies.at(-1).result.content[0].text).worker.running, false)
   })
 
   test('Content-Length framing works identically', () => {
